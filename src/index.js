@@ -157,7 +157,6 @@ app.post('/api/swap/route', async (req, res) => {
       fromAmount: amountWei,
       options: {
         slippage,
-        allowSwitchChain: false,
         maxPriceImpact: parseFloat(process.env.MAX_PRICE_IMPACT || '0.05'), // 5% default
       },
     };
@@ -335,6 +334,371 @@ app.post('/api/swap/route', async (req, res) => {
   }
 });
 
+// Bridge route endpoint
+app.post('/api/bridge/route', async (req, res) => {
+  // Log incoming request
+  console.log('[API Request] Incoming bridge route request:', {
+    method: req.method,
+    path: req.path,
+    ip: req.ip,
+    headers: {
+      'user-agent': req.get('user-agent'),
+      'content-type': req.get('content-type'),
+      origin: req.get('origin'),
+    },
+    body: req.body,
+    timestamp: new Date().toISOString(),
+  });
+
+  try {
+    const {
+      fromToken,
+      toToken,
+      amountWei,
+      fromChainId,
+      fromAddress,
+      toChainId,
+      toAddress,
+    } = req.body;
+
+    const sourceChainId = fromChainId;
+
+    // Validate required fields
+    if (
+      !fromToken ||
+      !toToken ||
+      !amountWei ||
+      !sourceChainId ||
+      !fromAddress
+    ) {
+      const errorResponse = {
+        error: 'Missing required fields',
+        required: [
+          'fromToken',
+          'toToken',
+          'amountWei',
+          'fromChainId',
+          'fromAddress',
+        ],
+      };
+      console.warn('[API Validation Error] Missing required fields:', {
+        statusCode: 400,
+        error: errorResponse.error,
+        received: {
+          fromToken: !!fromToken,
+          toToken: !!toToken,
+          amountWei: !!amountWei,
+          chainId: !!chainId,
+          fromChainId: !!fromChainId,
+          sourceChainId: !!sourceChainId,
+          fromAddress: !!fromAddress,
+        },
+        body: req.body,
+      });
+      return res.status(400).json(errorResponse);
+    }
+
+    // For bridge, destination chain is required (default to Arbitrum if not provided)
+    const destinationChainId = toChainId || 42161; // Arbitrum
+    const destinationAddress = toAddress || fromAddress;
+
+    // Validate addresses
+    if (
+      !/^0x[a-fA-F0-9]{40}$/.test(fromToken) ||
+      !/^0x[a-fA-F0-9]{40}$/.test(toToken)
+    ) {
+      return res.status(400).json({
+        error: 'Invalid token address format',
+      });
+    }
+
+    if (!/^0x[a-fA-F0-9]{40}$/.test(fromAddress)) {
+      return res.status(400).json({
+        error: 'Invalid wallet address format',
+      });
+    }
+
+    if (destinationAddress && !/^0x[a-fA-F0-9]{40}$/.test(destinationAddress)) {
+      return res.status(400).json({
+        error: 'Invalid destination wallet address format',
+      });
+    }
+
+    // Validate chainId (HyperEVM = 999 for source chain)
+    if (sourceChainId !== 999) {
+      return res.status(400).json({
+        error: 'Only HyperEVM (chainId: 999) is supported as source chain',
+      });
+    }
+
+    // Validate destination chainId (Arbitrum = 42161)
+    if (destinationChainId !== 42161) {
+      return res.status(400).json({
+        error:
+          'Only Arbitrum (chainId: 42161) is supported as destination chain',
+      });
+    }
+
+    // Ensure this is actually a bridge (different chains)
+    if (sourceChainId === destinationChainId) {
+      return res.status(400).json({
+        error:
+          'Use /api/swap/route for same-chain swaps. Bridge requires different source and destination chains.',
+      });
+    }
+
+    // Validate amount
+    const amount = BigInt(amountWei);
+    if (amount <= 0n) {
+      return res.status(400).json({
+        error: 'Amount must be greater than 0',
+      });
+    }
+
+    // Optional: Token allowlist (configure in .env)
+    const allowedFromTokens = process.env.ALLOWED_FROM_TOKENS?.split(',') || [];
+    const allowedToTokens = process.env.ALLOWED_TO_TOKENS?.split(',') || [];
+
+    if (
+      allowedFromTokens.length > 0 &&
+      !allowedFromTokens.includes(fromToken)
+    ) {
+      return res.status(403).json({
+        error: 'From token not in allowlist',
+      });
+    }
+
+    if (allowedToTokens.length > 0 && !allowedToTokens.includes(toToken)) {
+      return res.status(403).json({
+        error: 'To token not in allowlist',
+      });
+    }
+
+    console.log(
+      `[Bridge Request] ${fromToken} → ${toToken}, Amount: ${amountWei} wei, From Chain: ${sourceChainId} (HyperEVM), To Chain: ${destinationChainId} (Arbitrum)`
+    );
+
+    // Get routes from LI.FI
+    const slippage = parseFloat(process.env.SLIPPAGE_TOLERANCE || '0.01'); // 1% default
+
+    const routesRequest = {
+      fromChainId: sourceChainId,
+      toChainId: destinationChainId,
+      fromTokenAddress: fromToken,
+      toTokenAddress: toToken,
+      fromAddress: fromAddress,
+      toAddress: destinationAddress,
+      fromAmount: amountWei,
+      options: {
+        slippage,
+        maxPriceImpact: parseFloat(process.env.MAX_PRICE_IMPACT || '0.05'), // 5% default
+      },
+    };
+
+    let routesResponse;
+    try {
+      routesResponse = await getRoutes(routesRequest);
+    } catch (error) {
+      console.error('[LI.FI Error] Failed to fetch bridge routes:', {
+        error: error.message,
+        name: error.name,
+        stack: error.stack,
+        request: {
+          fromToken,
+          toToken,
+          amountWei,
+          fromChainId: sourceChainId,
+          fromAddress,
+          toChainId: destinationChainId,
+        },
+        routesRequest,
+      });
+      return res.status(500).json({
+        error: 'Failed to fetch bridge routes from LI.FI',
+        message: error.message,
+      });
+    }
+
+    if (!routesResponse.routes || routesResponse.routes.length === 0) {
+      const errorResponse = {
+        error: 'No bridge routes found',
+        message: 'LI.FI could not find a valid route for this bridge',
+      };
+      console.warn('[API Response] No bridge routes found:', {
+        statusCode: 404,
+        request: {
+          fromToken,
+          toToken,
+          amountWei,
+          fromChainId: sourceChainId,
+          toChainId: destinationChainId,
+        },
+        error: errorResponse.error,
+      });
+      return res.status(404).json(errorResponse);
+    }
+
+    // Select best route (first route is typically best)
+    const bestRoute = routesResponse.routes[0];
+    const steps = bestRoute.steps || [];
+
+    // Extract transactions from route steps with step information
+    // According to LI.FI docs, steps must be executed sequentially
+    const stepsWithTransactions = [];
+
+    for (let stepIndex = 0; stepIndex < steps.length; stepIndex++) {
+      const step = steps[stepIndex];
+      const stepTransactions = [];
+
+      try {
+        // Get transaction request for this step
+        const stepWithTransaction = await getStepTransaction(step);
+
+        // Check if step has transactionRequest
+        if (stepWithTransaction.transactionRequest) {
+          const tx = stepWithTransaction.transactionRequest;
+          stepTransactions.push({
+            to: tx.to,
+            data: tx.data || '0x',
+            value: tx.value ? String(tx.value) : undefined,
+            chainId: step.action.fromChainId, // Include chain ID for each transaction
+          });
+        } else if (step.includedSteps && step.includedSteps.length > 0) {
+          // Handle steps with includedSteps (LI.FI wraps multiple steps)
+          for (const includedStep of step.includedSteps) {
+            try {
+              const includedStepWithTx = await getStepTransaction(includedStep);
+              if (includedStepWithTx.transactionRequest) {
+                const tx = includedStepWithTx.transactionRequest;
+                stepTransactions.push({
+                  to: tx.to,
+                  data: tx.data || '0x',
+                  value: tx.value ? String(tx.value) : undefined,
+                  chainId: includedStep.action.fromChainId,
+                });
+              }
+            } catch (includedError) {
+              console.warn(
+                '[Step Transaction] Failed to get transaction for included step:',
+                {
+                  stepId: includedStep.id,
+                  error: includedError.message,
+                }
+              );
+            }
+          }
+        }
+
+        // Add step information with its transactions
+        if (stepTransactions.length > 0) {
+          stepsWithTransactions.push({
+            stepIndex: stepIndex + 1, // 1-based index for frontend
+            stepId: step.id,
+            type: step.type, // e.g., 'swap', 'bridge', 'cross'
+            tool: step.tool, // Bridge/DEX name
+            fromChainId: step.action?.fromChainId,
+            toChainId: step.action?.toChainId,
+            fromToken: step.action?.fromToken?.address,
+            toToken: step.action?.toToken?.address,
+            estimatedDuration: step.estimatedDuration,
+            transactions: stepTransactions,
+          });
+        }
+      } catch (stepError) {
+        console.error('[Step Transaction] Failed to get transaction:', {
+          stepId: step.id,
+          stepIndex: stepIndex + 1,
+          error: stepError.message,
+          stepType: step.type,
+        });
+      }
+    }
+
+    // Flatten all transactions for backward compatibility
+    const transactions = stepsWithTransactions.flatMap(
+      (step) => step.transactions
+    );
+
+    if (transactions.length === 0) {
+      console.error('[Bridge Route Error] No executable transactions found:', {
+        routeId: bestRoute.id,
+        stepsCount: steps.length,
+        stepDetails: steps.map((s) => ({
+          id: s.id,
+          type: s.type,
+          tool: s.tool,
+          hasIncludedSteps: !!s.includedSteps,
+          includedStepsCount: s.includedSteps?.length || 0,
+        })),
+      });
+      return res.status(500).json({
+        error: 'No executable transactions in bridge route',
+        message:
+          'LI.FI bridge route does not contain valid transaction data. This may happen if the bridge requires additional steps or the route cannot be executed.',
+      });
+    }
+
+    // Calculate quote info
+    const quote = {
+      fromAmount: bestRoute.fromAmount,
+      toAmount: bestRoute.toAmount,
+      toAmountMin: bestRoute.toAmountMin,
+      gasCosts: bestRoute.gasCosts,
+      estimatedDuration: bestRoute.steps.reduce(
+        (sum, step) => sum + (step.estimatedDuration || 0),
+        0
+      ),
+    };
+
+    console.log(
+      `[Bridge Route] Found route with ${stepsWithTransactions.length} step(s) and ${transactions.length} transaction(s), Quote: ${quote.toAmount} expected output, From Chain: ${sourceChainId}, To Chain: ${destinationChainId}`
+    );
+
+    const response = {
+      transactions, // Flattened for backward compatibility
+      steps: stepsWithTransactions, // Step-by-step execution info (execute sequentially)
+      quote,
+      routeId: bestRoute.id,
+      slippage,
+      isBridge: true,
+      fromChainId: sourceChainId,
+      toChainId: destinationChainId,
+    };
+
+    // Log successful response
+    console.log('[API Response] Bridge route response:', {
+      statusCode: 200,
+      routeId: bestRoute.id,
+      transactionsCount: transactions.length,
+      quote: {
+        fromAmount: quote.fromAmount,
+        toAmount: quote.toAmount,
+        toAmountMin: quote.toAmountMin,
+      },
+      timestamp: new Date().toISOString(),
+    });
+
+    // Return transactions for frontend to execute
+    res.json(response);
+  } catch (error) {
+    console.error('[Bridge Route Error] Unexpected error:', {
+      error: error.message,
+      name: error.name,
+      stack: error.stack,
+      request: {
+        body: req.body,
+        method: req.method,
+        path: req.path,
+        ip: req.ip,
+      },
+    });
+    res.status(500).json({
+      error: 'Internal server error',
+      message: error.message,
+    });
+  }
+});
+
 // Error handling middleware
 app.use((err, req, res, next) => {
   console.error('[Server Error] Unhandled error:', {
@@ -362,4 +726,7 @@ app.listen(PORT, () => {
   console.log(`Swap Backend Server running on http://localhost:${PORT}`);
   console.log(`Health check: http://localhost:${PORT}/health`);
   console.log(`Swap endpoint: POST http://localhost:${PORT}/api/swap/route`);
+  console.log(
+    `Bridge endpoint: POST http://localhost:${PORT}/api/bridge/route`
+  );
 });
