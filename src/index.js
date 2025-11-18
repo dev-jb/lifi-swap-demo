@@ -48,7 +48,15 @@ app.post('/api/swap/route', async (req, res) => {
   });
 
   try {
-    const { fromToken, toToken, amountWei, chainId, fromAddress } = req.body;
+    const {
+      fromToken,
+      toToken,
+      amountWei,
+      chainId,
+      fromAddress,
+      slippage: userSlippage, // Optional: user-provided slippage (0.01 = 1%)
+      maxPriceImpact: userMaxPriceImpact, // Optional: user-provided max price impact (0.05 = 5%)
+    } = req.body;
 
     // Validate required fields
     if (!fromToken || !toToken || !amountWei || !chainId || !fromAddress) {
@@ -145,7 +153,31 @@ app.post('/api/swap/route', async (req, res) => {
     );
 
     // Get routes from LI.FI
-    const slippage = parseFloat(process.env.SLIPPAGE_TOLERANCE || '0.01'); // 1% default
+    // Slippage: User-provided > Environment variable > Default (1%)
+    // Max Price Impact: User-provided > Environment variable > Default (5%)
+    const slippage =
+      userSlippage !== undefined
+        ? parseFloat(userSlippage)
+        : parseFloat(process.env.SLIPPAGE_TOLERANCE || '0.01'); // 1% default
+
+    const maxPriceImpact =
+      userMaxPriceImpact !== undefined
+        ? parseFloat(userMaxPriceImpact)
+        : parseFloat(process.env.MAX_PRICE_IMPACT || '0.05'); // 5% default
+
+    // Validate slippage (0% to 50%)
+    if (slippage < 0 || slippage > 0.5) {
+      return res.status(400).json({
+        error: 'Slippage must be between 0 and 0.5 (0% to 50%)',
+      });
+    }
+
+    // Validate max price impact (0% to 100%)
+    if (maxPriceImpact < 0 || maxPriceImpact > 1) {
+      return res.status(400).json({
+        error: 'Max price impact must be between 0 and 1 (0% to 100%)',
+      });
+    }
 
     const routesRequest = {
       fromChainId: chainId,
@@ -157,7 +189,7 @@ app.post('/api/swap/route', async (req, res) => {
       fromAmount: amountWei,
       options: {
         slippage,
-        maxPriceImpact: parseFloat(process.env.MAX_PRICE_IMPACT || '0.05'), // 5% default
+        maxPriceImpact,
       },
     };
 
@@ -359,6 +391,8 @@ app.post('/api/bridge/route', async (req, res) => {
       fromAddress,
       toChainId,
       toAddress,
+      slippage: userSlippage, // Optional: user-provided slippage (0.01 = 1%)
+      maxPriceImpact: userMaxPriceImpact, // Optional: user-provided max price impact (0.05 = 5%)
     } = req.body;
 
     const sourceChainId = fromChainId;
@@ -479,7 +513,31 @@ app.post('/api/bridge/route', async (req, res) => {
     );
 
     // Get routes from LI.FI
-    const slippage = parseFloat(process.env.SLIPPAGE_TOLERANCE || '0.01'); // 1% default
+    // Slippage: User-provided > Environment variable > Default (1%)
+    // Max Price Impact: User-provided > Environment variable > Default (5%)
+    const slippage =
+      userSlippage !== undefined
+        ? parseFloat(userSlippage)
+        : parseFloat(process.env.SLIPPAGE_TOLERANCE || '0.01'); // 1% default
+
+    const maxPriceImpact =
+      userMaxPriceImpact !== undefined
+        ? parseFloat(userMaxPriceImpact)
+        : parseFloat(process.env.MAX_PRICE_IMPACT || '0.05'); // 5% default
+
+    // Validate slippage (0% to 50%)
+    if (slippage < 0 || slippage > 0.5) {
+      return res.status(400).json({
+        error: 'Slippage must be between 0 and 0.5 (0% to 50%)',
+      });
+    }
+
+    // Validate max price impact (0% to 100%)
+    if (maxPriceImpact < 0 || maxPriceImpact > 1) {
+      return res.status(400).json({
+        error: 'Max price impact must be between 0 and 1 (0% to 100%)',
+      });
+    }
 
     const routesRequest = {
       fromChainId: sourceChainId,
@@ -491,7 +549,7 @@ app.post('/api/bridge/route', async (req, res) => {
       fromAmount: amountWei,
       options: {
         slippage,
-        maxPriceImpact: parseFloat(process.env.MAX_PRICE_IMPACT || '0.05'), // 5% default
+        maxPriceImpact,
       },
     };
 
