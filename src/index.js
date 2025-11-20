@@ -26,6 +26,74 @@ const PORT = process.env.PORT || 3000;
 app.use(cors());
 app.use(express.json());
 
+// Helper function to calculate auto slippage based on route characteristics
+const calculateAutoSlippage = (route) => {
+  if (!route) {
+    return parseFloat(process.env.SLIPPAGE_TOLERANCE || '0.01'); // Default 1%
+  }
+
+  // Base slippage (0.5% for stable swaps, 1% for others)
+  let baseSlippage = 0.005; // 0.5%
+
+  // Get route complexity (number of steps)
+  const stepsCount = route.steps?.length || 1;
+
+  // Add slippage based on route complexity
+  // More steps = higher slippage needed
+  const complexitySlippage = Math.min((stepsCount - 1) * 0.002, 0.01); // Max 1% for complexity
+
+  // Calculate price impact from route
+  // Price impact = (fromAmount - toAmount) / fromAmount (simplified)
+  let priceImpactSlippage = 0;
+  if (route.fromAmount && route.toAmount) {
+    try {
+      const fromAmount = BigInt(route.fromAmount);
+      const toAmount = BigInt(route.toAmount);
+      if (fromAmount > 0n) {
+        // Calculate price impact percentage
+        const impact = Number(fromAmount - toAmount) / Number(fromAmount);
+        // Add buffer: 1.5x price impact + 0.5% safety margin
+        priceImpactSlippage = Math.min(impact * 1.5 + 0.005, 0.05); // Cap at 5%
+      }
+    } catch (e) {
+      // If calculation fails, use default buffer
+      priceImpactSlippage = 0.005;
+    }
+  }
+
+  // For bridges, add extra slippage (bridges are more volatile)
+  const isBridge = route.steps?.some(
+    (step) => step.type === 'bridge' || step.type === 'cross'
+  );
+  const bridgeSlippage = isBridge ? 0.005 : 0; // Add 0.5% for bridges
+
+  // Calculate total auto slippage
+  const autoSlippage =
+    baseSlippage + complexitySlippage + priceImpactSlippage + bridgeSlippage;
+
+  // Clamp between min (0.5%) and max (5% for auto, configurable via env)
+  const minSlippage = parseFloat(process.env.AUTO_SLIPPAGE_MIN || '0.005'); // 0.5%
+  const maxSlippage = parseFloat(process.env.AUTO_SLIPPAGE_MAX || '0.05'); // 5%
+
+  const finalSlippage = Math.max(
+    minSlippage,
+    Math.min(autoSlippage, maxSlippage)
+  );
+
+  console.log('[Auto Slippage] Calculated:', {
+    baseSlippage,
+    complexitySlippage,
+    priceImpactSlippage,
+    bridgeSlippage,
+    stepsCount,
+    isBridge,
+    finalSlippage,
+    percentage: `${(finalSlippage * 100).toFixed(2)}%`,
+  });
+
+  return finalSlippage;
+};
+
 // Health check
 app.get('/health', (req, res) => {
   res.json({ status: 'ok', message: 'Swap backend is running' });
@@ -115,11 +183,11 @@ app.post('/api/swap/route', async (req, res) => {
     }
 
     // Validate chainId (HyperEVM = 999)
-    if (chainId !== 999) {
-      return res.status(400).json({
-        error: 'Only HyperEVM (chainId: 999) is supported',
-      });
-    }
+    // if (chainId !== 999) {
+    //   return res.status(400).json({
+    //     error: 'Only HyperEVM (chainId: 999) is supported',
+    //   });
+    // }
 
     // Validate amount
     const amount = BigInt(amountWei);
@@ -153,29 +221,30 @@ app.post('/api/swap/route', async (req, res) => {
     );
 
     // Get routes from LI.FI
-    // Slippage: User-provided > Environment variable > Default (1%)
+    // Slippage: User-provided > Auto-calculated > Environment variable > Default (1%)
     // Max Price Impact: User-provided > Environment variable > Default (5%)
-    const slippage =
-      userSlippage !== undefined
-        ? parseFloat(userSlippage)
-        : parseFloat(process.env.SLIPPAGE_TOLERANCE || '0.01'); // 1% default
-
     const maxPriceImpact =
       userMaxPriceImpact !== undefined
         ? parseFloat(userMaxPriceImpact)
         : parseFloat(process.env.MAX_PRICE_IMPACT || '0.05'); // 5% default
 
-    // Validate slippage (0% to 50%)
-    if (slippage < 0 || slippage > 0.5) {
-      return res.status(400).json({
-        error: 'Slippage must be between 0 and 0.5 (0% to 50%)',
-      });
-    }
-
     // Validate max price impact (0% to 100%)
     if (maxPriceImpact < 0 || maxPriceImpact > 1) {
       return res.status(400).json({
         error: 'Max price impact must be between 0 and 1 (0% to 100%)',
+      });
+    }
+
+    // Initial slippage: use user-provided, or conservative default for initial route fetch
+    let initialSlippage =
+      userSlippage !== undefined
+        ? parseFloat(userSlippage)
+        : parseFloat(process.env.SLIPPAGE_TOLERANCE || '0.01'); // 1% default
+
+    // Validate initial slippage (0% to 50%)
+    if (initialSlippage < 0 || initialSlippage > 0.5) {
+      return res.status(400).json({
+        error: 'Slippage must be between 0 and 0.5 (0% to 50%)',
       });
     }
 
@@ -188,7 +257,7 @@ app.post('/api/swap/route', async (req, res) => {
       toAddress: fromAddress, // Swap to same address
       fromAmount: amountWei,
       options: {
-        slippage,
+        slippage: initialSlippage,
         maxPriceImpact,
       },
     };
@@ -235,7 +304,55 @@ app.post('/api/swap/route', async (req, res) => {
     }
 
     // Select best route (first route is typically best)
-    const bestRoute = routesResponse.routes[0];
+    let bestRoute = routesResponse.routes[0];
+
+    // Calculate auto slippage if user didn't provide one
+    let finalSlippage = initialSlippage;
+    if (userSlippage === undefined) {
+      const autoSlippage = calculateAutoSlippage(bestRoute);
+
+      // If auto slippage differs significantly from initial (>20% difference), re-fetch routes
+      const slippageDiff = Math.abs(autoSlippage - initialSlippage);
+      const significantDiff = slippageDiff > initialSlippage * 0.2; // 20% threshold
+
+      if (significantDiff && autoSlippage > initialSlippage) {
+        console.log(
+          '[Auto Slippage] Re-fetching routes with optimized slippage:',
+          {
+            initialSlippage: `${(initialSlippage * 100).toFixed(2)}%`,
+            autoSlippage: `${(autoSlippage * 100).toFixed(2)}%`,
+            difference: `${(slippageDiff * 100).toFixed(2)}%`,
+          }
+        );
+
+        // Re-fetch routes with auto-calculated slippage
+        routesRequest.options.slippage = autoSlippage;
+        try {
+          const optimizedRoutesResponse = await getRoutes(routesRequest);
+          if (
+            optimizedRoutesResponse.routes &&
+            optimizedRoutesResponse.routes.length > 0
+          ) {
+            bestRoute = optimizedRoutesResponse.routes[0];
+            routesResponse = optimizedRoutesResponse;
+            finalSlippage = autoSlippage;
+            console.log(
+              '[Auto Slippage] Successfully re-fetched routes with optimized slippage'
+            );
+          }
+        } catch (refetchError) {
+          console.warn(
+            '[Auto Slippage] Failed to re-fetch with optimized slippage, using initial route:',
+            {
+              error: refetchError.message,
+            }
+          );
+          // Continue with initial route
+        }
+      } else {
+        finalSlippage = autoSlippage;
+      }
+    }
     const steps = bestRoute.steps || [];
 
     // Extract transactions from route steps
@@ -329,7 +446,8 @@ app.post('/api/swap/route', async (req, res) => {
       transactions,
       quote,
       routeId: bestRoute.id,
-      slippage,
+      slippage: finalSlippage,
+      autoSlippage: userSlippage === undefined,
     };
 
     // Log successful response
@@ -459,19 +577,19 @@ app.post('/api/bridge/route', async (req, res) => {
     }
 
     // Validate chainId (HyperEVM = 999 for source chain)
-    if (sourceChainId !== 999) {
-      return res.status(400).json({
-        error: 'Only HyperEVM (chainId: 999) is supported as source chain',
-      });
-    }
+    // if (sourceChainId !== 999) {
+    //   return res.status(400).json({
+    //     error: 'Only HyperEVM (chainId: 999) is supported as source chain',
+    //   });
+    // }
 
     // Validate destination chainId (Arbitrum = 42161)
-    if (destinationChainId !== 42161) {
-      return res.status(400).json({
-        error:
-          'Only Arbitrum (chainId: 42161) is supported as destination chain',
-      });
-    }
+    // if (destinationChainId !== 42161) {
+    //   return res.status(400).json({
+    //     error:
+    //       'Only Arbitrum (chainId: 42161) is supported as destination chain',
+    //   });
+    // }
 
     // Ensure this is actually a bridge (different chains)
     if (sourceChainId === destinationChainId) {
@@ -509,33 +627,34 @@ app.post('/api/bridge/route', async (req, res) => {
     }
 
     console.log(
-      `[Bridge Request] ${fromToken} → ${toToken}, Amount: ${amountWei} wei, From Chain: ${sourceChainId} (HyperEVM), To Chain: ${destinationChainId} (Arbitrum)`
+      `[Bridge Request] ${fromToken} → ${toToken}, Amount: ${amountWei} wei, From Chain: ${sourceChainId}, To Chain: ${destinationChainId}`
     );
 
     // Get routes from LI.FI
-    // Slippage: User-provided > Environment variable > Default (1%)
+    // Slippage: User-provided > Auto-calculated > Environment variable > Default (1%)
     // Max Price Impact: User-provided > Environment variable > Default (5%)
-    const slippage =
-      userSlippage !== undefined
-        ? parseFloat(userSlippage)
-        : parseFloat(process.env.SLIPPAGE_TOLERANCE || '0.01'); // 1% default
-
     const maxPriceImpact =
       userMaxPriceImpact !== undefined
         ? parseFloat(userMaxPriceImpact)
         : parseFloat(process.env.MAX_PRICE_IMPACT || '0.05'); // 5% default
 
-    // Validate slippage (0% to 50%)
-    if (slippage < 0 || slippage > 0.5) {
-      return res.status(400).json({
-        error: 'Slippage must be between 0 and 0.5 (0% to 50%)',
-      });
-    }
-
     // Validate max price impact (0% to 100%)
     if (maxPriceImpact < 0 || maxPriceImpact > 1) {
       return res.status(400).json({
         error: 'Max price impact must be between 0 and 1 (0% to 100%)',
+      });
+    }
+
+    // Initial slippage: use user-provided, or conservative default for initial route fetch
+    let initialSlippage =
+      userSlippage !== undefined
+        ? parseFloat(userSlippage)
+        : parseFloat(process.env.SLIPPAGE_TOLERANCE || '0.01'); // 1% default
+
+    // Validate initial slippage (0% to 50%)
+    if (initialSlippage < 0 || initialSlippage > 0.5) {
+      return res.status(400).json({
+        error: 'Slippage must be between 0 and 0.5 (0% to 50%)',
       });
     }
 
@@ -548,7 +667,7 @@ app.post('/api/bridge/route', async (req, res) => {
       toAddress: destinationAddress,
       fromAmount: amountWei,
       options: {
-        slippage,
+        slippage: initialSlippage,
         maxPriceImpact,
       },
     };
@@ -597,7 +716,55 @@ app.post('/api/bridge/route', async (req, res) => {
     }
 
     // Select best route (first route is typically best)
-    const bestRoute = routesResponse.routes[0];
+    let bestRoute = routesResponse.routes[0];
+
+    // Calculate auto slippage if user didn't provide one
+    let finalSlippage = initialSlippage;
+    if (userSlippage === undefined) {
+      const autoSlippage = calculateAutoSlippage(bestRoute);
+
+      // If auto slippage differs significantly from initial (>20% difference), re-fetch routes
+      const slippageDiff = Math.abs(autoSlippage - initialSlippage);
+      const significantDiff = slippageDiff > initialSlippage * 0.2; // 20% threshold
+
+      if (significantDiff && autoSlippage > initialSlippage) {
+        console.log(
+          '[Auto Slippage] Re-fetching bridge routes with optimized slippage:',
+          {
+            initialSlippage: `${(initialSlippage * 100).toFixed(2)}%`,
+            autoSlippage: `${(autoSlippage * 100).toFixed(2)}%`,
+            difference: `${(slippageDiff * 100).toFixed(2)}%`,
+          }
+        );
+
+        // Re-fetch routes with auto-calculated slippage
+        routesRequest.options.slippage = autoSlippage;
+        try {
+          const optimizedRoutesResponse = await getRoutes(routesRequest);
+          if (
+            optimizedRoutesResponse.routes &&
+            optimizedRoutesResponse.routes.length > 0
+          ) {
+            bestRoute = optimizedRoutesResponse.routes[0];
+            routesResponse = optimizedRoutesResponse;
+            finalSlippage = autoSlippage;
+            console.log(
+              '[Auto Slippage] Successfully re-fetched bridge routes with optimized slippage'
+            );
+          }
+        } catch (refetchError) {
+          console.warn(
+            '[Auto Slippage] Failed to re-fetch bridge routes with optimized slippage, using initial route:',
+            {
+              error: refetchError.message,
+            }
+          );
+          // Continue with initial route
+        }
+      } else {
+        finalSlippage = autoSlippage;
+      }
+    }
     const steps = bestRoute.steps || [];
 
     // Extract transactions from route steps with step information
@@ -717,7 +884,8 @@ app.post('/api/bridge/route', async (req, res) => {
       steps: stepsWithTransactions, // Step-by-step execution info (execute sequentially)
       quote,
       routeId: bestRoute.id,
-      slippage,
+      slippage: finalSlippage,
+      autoSlippage: userSlippage === undefined,
       isBridge: true,
       fromChainId: sourceChainId,
       toChainId: destinationChainId,
