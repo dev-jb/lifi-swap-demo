@@ -26,6 +26,20 @@ const PORT = process.env.PORT || 3000;
 app.use(cors());
 app.use(express.json());
 
+// Helper function to check if a route uses AcrossV4 bridge
+const isAcrossV4Route = (route) => {
+  if (!route || !route.steps) {
+    return false;
+  }
+
+  // Check if any step uses Across bridge
+  // AcrossV4 tool name in LI.FI is typically "across" or "acrossv4"
+  return route.steps.some((step) => {
+    const tool = step.tool?.toLowerCase() || '';
+    return tool.includes('across');
+  });
+};
+
 // Helper function to calculate auto slippage based on route characteristics
 const calculateAutoSlippage = (route) => {
   if (!route) {
@@ -715,8 +729,50 @@ app.post('/api/bridge/route', async (req, res) => {
       return res.status(404).json(errorResponse);
     }
 
-    // Select best route (first route is typically best)
-    let bestRoute = routesResponse.routes[0];
+    // Filter routes to only include AcrossV4 bridges
+    const acrossV4Routes = routesResponse.routes.filter(isAcrossV4Route);
+
+    if (acrossV4Routes.length === 0) {
+      const errorResponse = {
+        error: 'No AcrossV4 bridge routes found',
+        message:
+          'LI.FI could not find a valid AcrossV4 route for this bridge. Available bridges: ' +
+          routesResponse.routes
+            .map((route) => {
+              const tools =
+                route.steps
+                  ?.map((step) => step.tool)
+                  .filter(Boolean)
+                  .join(', ') || 'unknown';
+              return tools;
+            })
+            .join('; '),
+      };
+      console.warn('[API Response] No AcrossV4 bridge routes found:', {
+        statusCode: 404,
+        request: {
+          fromToken,
+          toToken,
+          amountWei,
+          fromChainId: sourceChainId,
+          toChainId: destinationChainId,
+        },
+        totalRoutes: routesResponse.routes.length,
+        availableBridges: routesResponse.routes.map((route) => ({
+          routeId: route.id,
+          tools: route.steps?.map((step) => step.tool).filter(Boolean) || [],
+        })),
+        error: errorResponse.error,
+      });
+      return res.status(404).json(errorResponse);
+    }
+
+    console.log(
+      `[Bridge Route] Filtered to ${acrossV4Routes.length} AcrossV4 route(s) out of ${routesResponse.routes.length} total route(s)`
+    );
+
+    // Select best AcrossV4 route (first route is typically best)
+    let bestRoute = acrossV4Routes[0];
 
     // Calculate auto slippage if user didn't provide one
     let finalSlippage = initialSlippage;
@@ -745,12 +801,21 @@ app.post('/api/bridge/route', async (req, res) => {
             optimizedRoutesResponse.routes &&
             optimizedRoutesResponse.routes.length > 0
           ) {
-            bestRoute = optimizedRoutesResponse.routes[0];
-            routesResponse = optimizedRoutesResponse;
-            finalSlippage = autoSlippage;
-            console.log(
-              '[Auto Slippage] Successfully re-fetched bridge routes with optimized slippage'
-            );
+            // Filter to only AcrossV4 routes
+            const optimizedAcrossV4Routes =
+              optimizedRoutesResponse.routes.filter(isAcrossV4Route);
+            if (optimizedAcrossV4Routes.length > 0) {
+              bestRoute = optimizedAcrossV4Routes[0];
+              routesResponse = optimizedRoutesResponse;
+              finalSlippage = autoSlippage;
+              console.log(
+                '[Auto Slippage] Successfully re-fetched AcrossV4 bridge routes with optimized slippage'
+              );
+            } else {
+              console.warn(
+                '[Auto Slippage] Re-fetched routes but no AcrossV4 routes found, using initial route'
+              );
+            }
           }
         } catch (refetchError) {
           console.warn(
