@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import { getRoutes, getStepTransaction, config as lifiConfig } from '@lifi/sdk';
+import { ChangellyClient } from './changelly/changelly-client.js';
 
 dotenv.config();
 
@@ -953,6 +954,615 @@ app.post('/api/bridge/route', async (req, res) => {
   }
 });
 
+// Initialize Changelly client if API keys are provided
+let changellyClient = null;
+if (
+  process.env.CHANGELLY_API_PUBLIC_KEY &&
+  process.env.CHANGELLY_API_PRIVATE_KEY
+) {
+  changellyClient = new ChangellyClient({
+    apiPublicKey: process.env.CHANGELLY_API_PUBLIC_KEY,
+    apiPrivateKey: process.env.CHANGELLY_API_PRIVATE_KEY,
+  });
+  console.log('Changelly API client initialized');
+} else {
+  console.log(
+    'Changelly API keys not set - Changelly endpoints will be disabled'
+  );
+  console.log(
+    '   To enable Changelly, set CHANGELLY_API_PUBLIC_KEY and CHANGELLY_API_PRIVATE_KEY in .env'
+  );
+}
+
+// Changelly API endpoints
+// Get list of supported currencies
+app.get('/api/changelly/currencies', async (req, res) => {
+  if (!changellyClient) {
+    return res.status(503).json({
+      error: 'Changelly API not configured',
+      message: 'Changelly API keys are not set in environment variables',
+    });
+  }
+
+  try {
+    const { type, providerCode, supportedFlow } = req.query;
+    const params = {};
+    if (type) params.type = type;
+    if (providerCode) params.providerCode = providerCode;
+    if (supportedFlow) params.supportedFlow = supportedFlow;
+
+    const currencies = await changellyClient.getCurrencies(params);
+    res.json(currencies);
+  } catch (error) {
+    console.error('[Changelly Error] Failed to fetch currencies:', {
+      error: error.message,
+      stack: error.stack,
+      query: req.query,
+    });
+    res.status(500).json({
+      error: 'Failed to fetch currencies from Changelly',
+      message: error.message,
+    });
+  }
+});
+
+// Get a specific currency by ticker
+app.get('/api/changelly/currencies/:ticker', async (req, res) => {
+  if (!changellyClient) {
+    return res.status(503).json({
+      error: 'Changelly API not configured',
+      message: 'Changelly API keys are not set in environment variables',
+    });
+  }
+
+  try {
+    const { ticker } = req.params;
+    const { type, providerCode, supportedFlow } = req.query;
+    const params = {};
+    if (type) params.type = type;
+    if (providerCode) params.providerCode = providerCode;
+    if (supportedFlow) params.supportedFlow = supportedFlow;
+
+    const currency = await changellyClient.getCurrency(ticker, params);
+    if (!currency) {
+      return res.status(404).json({
+        error: 'Currency not found',
+        message: `Currency with ticker '${ticker}' not found`,
+      });
+    }
+    res.json(currency);
+  } catch (error) {
+    console.error('[Changelly Error] Failed to fetch currency:', {
+      error: error.message,
+      stack: error.stack,
+      ticker: req.params.ticker,
+      query: req.query,
+    });
+    res.status(500).json({
+      error: 'Failed to fetch currency from Changelly',
+      message: error.message,
+    });
+  }
+});
+
+// Get on-ramp offers (buying crypto with fiat)
+// Example: EUR -> ETH (buying Ethereum with Euros)
+app.get('/api/changelly/onramp/offers', async (req, res) => {
+  if (!changellyClient) {
+    return res.status(503).json({
+      error: 'Changelly API not configured',
+      message: 'Changelly API keys are not set in environment variables',
+    });
+  }
+
+  try {
+    const {
+      currencyFrom,
+      currencyTo,
+      amountFrom,
+      country,
+      providerCode,
+      externalUserID,
+      state,
+      ip,
+    } = req.query;
+
+    // Validate required fields
+    if (!currencyFrom || !currencyTo || !amountFrom || !country) {
+      return res.status(400).json({
+        error: 'Missing required fields',
+        required: ['currencyFrom', 'currencyTo', 'amountFrom', 'country'],
+        received: {
+          currencyFrom: !!currencyFrom,
+          currencyTo: !!currencyTo,
+          amountFrom: !!amountFrom,
+          country: !!country,
+        },
+      });
+    }
+
+    // Validate amountFrom is a valid number
+    if (isNaN(parseFloat(amountFrom)) || parseFloat(amountFrom) <= 0) {
+      return res.status(400).json({
+        error: 'Invalid amountFrom',
+        message: 'amountFrom must be a valid positive number',
+      });
+    }
+
+    // Validate country is ISO 3166-1 Alpha-2 format (2 uppercase letters)
+    if (!/^[A-Z]{2}$/.test(country)) {
+      return res.status(400).json({
+        error: 'Invalid country code',
+        message:
+          'country must be a valid ISO 3166-1 Alpha-2 code (e.g., FR, US)',
+      });
+    }
+
+    // Validate IP address format if provided
+    if (ip && !/^(\d{1,3}\.){3}\d{1,3}$/.test(ip)) {
+      return res.status(400).json({
+        error: 'Invalid IP address',
+        message: 'ip must be a valid IP address format',
+      });
+    }
+
+    const params = {
+      currencyFrom,
+      currencyTo,
+      amountFrom,
+      country,
+    };
+    if (providerCode) params.providerCode = providerCode;
+    if (externalUserID) params.externalUserID = externalUserID;
+    if (state) params.state = state;
+    if (ip) params.ip = ip;
+
+    const offers = await changellyClient.getOnRampOffers(params);
+    res.json(offers);
+  } catch (error) {
+    console.error('[Changelly Error] Failed to fetch offers:', {
+      error: error.message,
+      errorType: error.errorType,
+      errorDetails: error.errorDetails,
+      statusCode: error.statusCode,
+      stack: error.stack,
+      query: req.query,
+    });
+
+    // Return appropriate status code based on error
+    const statusCode = error.statusCode || 500;
+
+    // Build error response with details
+    const errorResponse = {
+      error: 'Failed to fetch offers from Changelly',
+      message: error.message,
+    };
+
+    // Add error details if available (helpful for validation errors)
+    if (error.errorType) {
+      errorResponse.errorType = error.errorType;
+    }
+    if (error.errorDetails) {
+      errorResponse.errorDetails = error.errorDetails;
+    }
+
+    res.status(statusCode).json(errorResponse);
+  }
+});
+
+// Get off-ramp offers (selling crypto for fiat)
+// Example: ETH -> EUR (selling Ethereum for Euros)
+app.get('/api/changelly/offramp/offers', async (req, res) => {
+  if (!changellyClient) {
+    return res.status(503).json({
+      error: 'Changelly API not configured',
+      message: 'Changelly API keys are not set in environment variables',
+    });
+  }
+
+  try {
+    const {
+      currencyFrom,
+      currencyTo,
+      amountFrom,
+      country,
+      providerCode,
+      externalUserID,
+      state,
+      ip,
+    } = req.query;
+
+    // Validate required fields
+    if (!currencyFrom || !currencyTo || !amountFrom || !country) {
+      return res.status(400).json({
+        error: 'Missing required fields',
+        required: ['currencyFrom', 'currencyTo', 'amountFrom', 'country'],
+        received: {
+          currencyFrom: !!currencyFrom,
+          currencyTo: !!currencyTo,
+          amountFrom: !!amountFrom,
+          country: !!country,
+        },
+      });
+    }
+
+    // Validate amountFrom is a valid number
+    if (isNaN(parseFloat(amountFrom)) || parseFloat(amountFrom) <= 0) {
+      return res.status(400).json({
+        error: 'Invalid amountFrom',
+        message: 'amountFrom must be a valid positive number',
+      });
+    }
+
+    // Validate country is ISO 3166-1 Alpha-2 format (2 uppercase letters)
+    if (!/^[A-Z]{2}$/.test(country)) {
+      return res.status(400).json({
+        error: 'Invalid country code',
+        message:
+          'country must be a valid ISO 3166-1 Alpha-2 code (e.g., FR, US)',
+      });
+    }
+
+    // Validate currencyTo is ISO4217 (fiat) for off-ramp
+    // Common fiat currencies: EUR, USD, GBP, etc.
+    const fiatCurrencies = [
+      'EUR',
+      'USD',
+      'GBP',
+      'JPY',
+      'AUD',
+      'CAD',
+      'CHF',
+      'CNY',
+      'SEK',
+      'NZD',
+      'MXN',
+      'SGD',
+      'HKD',
+      'NOK',
+      'TRY',
+      'RUB',
+      'INR',
+      'BRL',
+      'ZAR',
+      'KRW',
+    ];
+    if (!fiatCurrencies.includes(currencyTo.toUpperCase())) {
+      return res.status(400).json({
+        error: 'Invalid currencyTo for off-ramp',
+        message:
+          'currencyTo must be a valid ISO4217 fiat currency code (e.g., EUR, USD) for off-ramp. Use on-ramp endpoint for buying crypto.',
+        examples: fiatCurrencies.slice(0, 10),
+      });
+    }
+
+    // Validate IP address format if provided
+    if (ip && !/^(\d{1,3}\.){3}\d{1,3}$/.test(ip)) {
+      return res.status(400).json({
+        error: 'Invalid IP address',
+        message: 'ip must be a valid IP address format',
+      });
+    }
+
+    const params = {
+      currencyFrom,
+      currencyTo,
+      amountFrom,
+      country,
+    };
+    if (providerCode) params.providerCode = providerCode;
+    if (externalUserID) params.externalUserID = externalUserID;
+    if (state) params.state = state;
+    if (ip) params.ip = ip;
+
+    const offers = await changellyClient.getOffRampOffers(params);
+    res.json(offers);
+  } catch (error) {
+    console.error('[Changelly Error] Failed to fetch off-ramp offers:', {
+      error: error.message,
+      errorType: error.errorType,
+      errorDetails: error.errorDetails,
+      statusCode: error.statusCode,
+      stack: error.stack,
+      query: req.query,
+    });
+
+    // Return appropriate status code based on error
+    const statusCode = error.statusCode || 500;
+
+    // Build error response with details
+    const errorResponse = {
+      error: 'Failed to fetch off-ramp offers from Changelly',
+      message: error.message,
+    };
+
+    // Add error details if available (helpful for validation errors)
+    if (error.errorType) {
+      errorResponse.errorType = error.errorType;
+    }
+    if (error.errorDetails) {
+      errorResponse.errorDetails = error.errorDetails;
+    }
+
+    res.status(statusCode).json(errorResponse);
+  }
+});
+
+// Legacy endpoint for backward compatibility
+// Automatically detects on-ramp vs off-ramp based on currency types
+app.get('/api/changelly/offers', async (req, res) => {
+  if (!changellyClient) {
+    return res.status(503).json({
+      error: 'Changelly API not configured',
+      message: 'Changelly API keys are not set in environment variables',
+    });
+  }
+
+  try {
+    const { currencyFrom, currencyTo } = req.query;
+
+    if (!currencyFrom || !currencyTo) {
+      return res.status(400).json({
+        error: 'Missing currency parameters',
+        message: 'currencyFrom and currencyTo are required',
+        hint: 'Use /api/changelly/onramp/offers for fiat->crypto or /api/changelly/offramp/offers for crypto->fiat',
+      });
+    }
+
+    // Detect flow type based on currency types
+    // Common fiat currencies (ISO4217)
+    const fiatCurrencies = [
+      'EUR',
+      'USD',
+      'GBP',
+      'JPY',
+      'AUD',
+      'CAD',
+      'CHF',
+      'CNY',
+      'SEK',
+      'NZD',
+      'MXN',
+      'SGD',
+      'HKD',
+      'NOK',
+      'TRY',
+      'RUB',
+      'INR',
+      'BRL',
+      'ZAR',
+      'KRW',
+    ];
+    const isFromFiat = fiatCurrencies.includes(currencyFrom.toUpperCase());
+    const isToFiat = fiatCurrencies.includes(currencyTo.toUpperCase());
+
+    if (isFromFiat && !isToFiat) {
+      // On-ramp: fiat -> crypto
+      // Redirect to on-ramp endpoint by calling the handler logic
+      const onRampParams = { ...req.query };
+      const offers = await changellyClient.getOnRampOffers(onRampParams);
+      return res.json(offers);
+    } else if (!isFromFiat && isToFiat) {
+      // Off-ramp: crypto -> fiat
+      // Redirect to off-ramp endpoint by calling the handler logic
+      const offRampParams = { ...req.query };
+      const offers = await changellyClient.getOffRampOffers(offRampParams);
+      return res.json(offers);
+    } else {
+      return res.status(400).json({
+        error: 'Invalid currency pair',
+        message:
+          'Cannot determine flow type. Use /api/changelly/onramp/offers for fiat->crypto or /api/changelly/offramp/offers for crypto->fiat',
+        hint: 'currencyFrom should be fiat (EUR, USD, etc.) and currencyTo should be crypto (ETH, BTC, etc.) for on-ramp, or vice versa for off-ramp',
+        received: {
+          currencyFrom,
+          currencyTo,
+          detectedFromFiat: isFromFiat,
+          detectedToFiat: isToFiat,
+        },
+      });
+    }
+  } catch (error) {
+    console.error('[Changelly Error] Failed to route offers request:', {
+      error: error.message,
+      errorType: error.errorType,
+      errorDetails: error.errorDetails,
+      statusCode: error.statusCode,
+      stack: error.stack,
+      query: req.query,
+    });
+
+    const statusCode = error.statusCode || 500;
+    const errorResponse = {
+      error: 'Failed to process offers request',
+      message: error.message,
+    };
+
+    if (error.errorType) {
+      errorResponse.errorType = error.errorType;
+    }
+    if (error.errorDetails) {
+      errorResponse.errorDetails = error.errorDetails;
+    }
+
+    res.status(statusCode).json(errorResponse);
+  }
+});
+
+// Create a crypto purchase order (on-ramp)
+app.post('/api/changelly/orders', async (req, res) => {
+  if (!changellyClient) {
+    return res.status(503).json({
+      error: 'Changelly API not configured',
+      message: 'Changelly API keys are not set in environment variables',
+    });
+  }
+
+  try {
+    const {
+      externalOrderId,
+      externalUserId,
+      providerCode,
+      currencyFrom,
+      currencyTo,
+      amountFrom,
+      country,
+      walletAddress,
+      state,
+      ip,
+      walletExtraId,
+      paymentMethod,
+      userAgent,
+      metadata,
+      returnSuccessUrl,
+      returnFailedUrl,
+    } = req.body;
+
+    // Validate required fields
+    const requiredFields = {
+      externalOrderId,
+      externalUserId,
+      providerCode,
+      currencyFrom,
+      currencyTo,
+      amountFrom,
+      country,
+      walletAddress,
+    };
+
+    const missingFields = Object.entries(requiredFields)
+      .filter(([_, value]) => !value)
+      .map(([key]) => key);
+
+    if (missingFields.length > 0) {
+      return res.status(400).json({
+        error: 'Missing required fields',
+        required: Object.keys(requiredFields),
+        missing: missingFields,
+        received: Object.fromEntries(
+          Object.entries(requiredFields).map(([key, value]) => [key, !!value])
+        ),
+      });
+    }
+
+    // Validate amountFrom is a valid number
+    if (isNaN(parseFloat(amountFrom)) || parseFloat(amountFrom) <= 0) {
+      return res.status(400).json({
+        error: 'Invalid amountFrom',
+        message: 'amountFrom must be a valid positive number',
+      });
+    }
+
+    // Validate country is ISO 3166-1 Alpha-2 format (2 uppercase letters)
+    if (!/^[A-Z]{2}$/.test(country)) {
+      return res.status(400).json({
+        error: 'Invalid country code',
+        message:
+          'country must be a valid ISO 3166-1 Alpha-2 code (e.g., FR, US)',
+      });
+    }
+
+    // Validate state is required if country is US
+    if (country === 'US' && !state) {
+      return res.status(400).json({
+        error: 'State required for US',
+        message:
+          'state parameter is required when country is US (ISO 3166-2 code)',
+      });
+    }
+
+    // Validate IP address format if provided
+    if (ip && !/^(\d{1,3}\.){3}\d{1,3}$/.test(ip)) {
+      return res.status(400).json({
+        error: 'Invalid IP address',
+        message: 'ip must be a valid IP address format',
+      });
+    }
+
+    // Validate return URLs if provided
+    if (returnSuccessUrl && !isValidUrl(returnSuccessUrl)) {
+      return res.status(400).json({
+        error: 'Invalid returnSuccessUrl',
+        message: 'returnSuccessUrl must be a valid URL',
+      });
+    }
+
+    if (returnFailedUrl && !isValidUrl(returnFailedUrl)) {
+      return res.status(400).json({
+        error: 'Invalid returnFailedUrl',
+        message: 'returnFailedUrl must be a valid URL',
+      });
+    }
+
+    // Validate wallet address format (basic check)
+    if (
+      !/^0x[a-fA-F0-9]{40}$/.test(walletAddress) &&
+      !walletAddress.match(/^[a-zA-Z0-9]{25,}$/)
+    ) {
+      // Allow non-0x addresses for non-EVM chains
+      console.warn(
+        '[Changelly Warning] Wallet address format may be invalid:',
+        walletAddress
+      );
+    }
+
+    const params = {
+      externalOrderId,
+      externalUserId,
+      providerCode,
+      currencyFrom: currencyFrom.toUpperCase(),
+      currencyTo: currencyTo.toUpperCase(),
+      amountFrom,
+      country: country.toUpperCase(),
+      walletAddress,
+    };
+
+    // Add optional parameters if provided
+    if (state) params.state = state;
+    if (ip) params.ip = ip;
+    if (walletExtraId) params.walletExtraId = walletExtraId;
+    if (paymentMethod) params.paymentMethod = paymentMethod;
+    if (userAgent) params.userAgent = userAgent;
+    if (metadata) params.metadata = metadata;
+    if (returnSuccessUrl) params.returnSuccessUrl = returnSuccessUrl;
+    if (returnFailedUrl) params.returnFailedUrl = returnFailedUrl;
+
+    const order = await changellyClient.createOrder(params);
+    res.json(order);
+  } catch (error) {
+    console.error('[Changelly Error] Failed to create order:', {
+      error: error.message,
+      stack: error.stack,
+      body: req.body,
+    });
+
+    // Try to extract error details from Changelly API response
+    let statusCode = 500;
+    let errorMessage = error.message;
+
+    // Check if error message contains status code
+    const statusMatch = error.message.match(/\((\d+)\)/);
+    if (statusMatch) {
+      statusCode = parseInt(statusMatch[1]);
+    }
+
+    res.status(statusCode).json({
+      error: 'Failed to create order with Changelly',
+      message: errorMessage,
+    });
+  }
+});
+
+// Helper function to validate URLs
+function isValidUrl(string) {
+  try {
+    const url = new URL(string);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch (_) {
+    return false;
+  }
+}
+
 // Error handling middleware
 app.use((err, req, res, next) => {
   console.error('[Server Error] Unhandled error:', {
@@ -983,4 +1593,24 @@ app.listen(PORT, () => {
   console.log(
     `Bridge endpoint: POST http://localhost:${PORT}/api/bridge/route`
   );
+  if (changellyClient) {
+    console.log(
+      `Changelly currencies: GET http://localhost:${PORT}/api/changelly/currencies`
+    );
+    console.log(
+      `Changelly currency: GET http://localhost:${PORT}/api/changelly/currencies/:ticker`
+    );
+    console.log(
+      `Changelly on-ramp offers: GET http://localhost:${PORT}/api/changelly/onramp/offers`
+    );
+    console.log(
+      `Changelly off-ramp offers: GET http://localhost:${PORT}/api/changelly/offramp/offers`
+    );
+    console.log(
+      `Changelly offers (auto-detect): GET http://localhost:${PORT}/api/changelly/offers`
+    );
+    console.log(
+      `Changelly create order: POST http://localhost:${PORT}/api/changelly/orders`
+    );
+  }
 });
