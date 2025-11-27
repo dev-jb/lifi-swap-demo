@@ -234,6 +234,62 @@ export class ChangellyClient {
   }
 
   /**
+   * Get orders by a partner key
+   * List of orders for a specific partner key with optional filters
+   *
+   * @param {Object} params - Query parameters for filtering orders
+   * @param {string} [params.startDate] - Start date for filtering orders in ISO format in UTC time zone
+   * @param {string} [params.endDate] - End date for filtering orders in ISO format in UTC time zone
+   * @param {string[]} [params.orderId] - Array of order IDs that have been received in response POST /orders or /sell/orders
+   * @param {string[]} [params.externalUserId] - Array of external user IDs that you have sent in request POST /orders or /sell/orders
+   * @param {string[]} [params.externalOrderId] - Array of external order IDs that you have sent in request POST /orders or /sell/orders
+   * @param {string[]} [params.status] - Array of order statuses. Enum: created/pending/hold/refunded/expired/failed/complete
+   * @param {number} [params.offset] - Skip items to start. Minimum: 0
+   * @param {number} [params.limit] - Set the maximum number of items. The limit is from 1 to 100
+   * @returns {Promise<Object>} Response object with orders array, total, limit, and offset
+   */
+  async getOrders(params = {}) {
+    // Build query string
+    const queryParams = new URLSearchParams();
+
+    if (params.startDate) {
+      queryParams.append('startDate', params.startDate);
+    }
+    if (params.endDate) {
+      queryParams.append('endDate', params.endDate);
+    }
+    if (params.orderId && Array.isArray(params.orderId)) {
+      // Handle array parameters - append each value
+      params.orderId.forEach((id) => queryParams.append('orderId', id));
+    }
+    if (params.externalUserId && Array.isArray(params.externalUserId)) {
+      params.externalUserId.forEach((id) =>
+        queryParams.append('externalUserId', id)
+      );
+    }
+    if (params.externalOrderId && Array.isArray(params.externalOrderId)) {
+      params.externalOrderId.forEach((id) =>
+        queryParams.append('externalOrderId', id)
+      );
+    }
+    if (params.status && Array.isArray(params.status)) {
+      params.status.forEach((s) => queryParams.append('status', s));
+    }
+    if (params.offset !== undefined) {
+      queryParams.append('offset', params.offset.toString());
+    }
+    if (params.limit !== undefined) {
+      queryParams.append('limit', params.limit.toString());
+    }
+
+    const queryString = queryParams.toString();
+    const endpoint = `/v1/orders${queryString ? `?${queryString}` : ''}`;
+
+    const response = await this.makeRequest(endpoint, 'GET');
+    return response;
+  }
+
+  /**
    * Create a crypto purchase order and get a redirect URL to the purchase page
    *
    * @param {Object} params - Order creation parameters

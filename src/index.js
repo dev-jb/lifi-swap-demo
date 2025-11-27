@@ -1389,6 +1389,232 @@ app.get('/api/changelly/offers', async (req, res) => {
   }
 });
 
+// Get orders by a partner key (with optional filters)
+app.get('/api/changelly/orders', async (req, res) => {
+  if (!changellyClient) {
+    return res.status(503).json({
+      error: 'Changelly API not configured',
+      message: 'Changelly API keys are not set in environment variables',
+    });
+  }
+
+  try {
+    const {
+      startDate,
+      endDate,
+      orderId,
+      externalUserId,
+      externalOrderId,
+      status,
+      offset,
+      limit,
+    } = req.query;
+
+    // Build params object
+    const params = {};
+
+    // Handle date parameters
+    if (startDate) {
+      // Validate ISO date format
+      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(startDate)) {
+        return res.status(400).json({
+          error: 'Invalid startDate format',
+          message:
+            'startDate must be in ISO 8601 format in UTC time zone (e.g., 2025-09-18T11:00:00.000Z)',
+        });
+      }
+      params.startDate = startDate;
+    }
+
+    if (endDate) {
+      // Validate ISO date format
+      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(endDate)) {
+        return res.status(400).json({
+          error: 'Invalid endDate format',
+          message:
+            'endDate must be in ISO 8601 format in UTC time zone (e.g., 2025-09-18T11:00:00.000Z)',
+        });
+      }
+      params.endDate = endDate;
+    }
+
+    // Handle array parameters (can be comma-separated strings or arrays)
+    if (orderId) {
+      params.orderId = Array.isArray(orderId) ? orderId : orderId.split(',');
+    }
+
+    if (externalUserId) {
+      params.externalUserId = Array.isArray(externalUserId)
+        ? externalUserId
+        : externalUserId.split(',');
+    }
+
+    if (externalOrderId) {
+      params.externalOrderId = Array.isArray(externalOrderId)
+        ? externalOrderId
+        : externalOrderId.split(',');
+    }
+
+    // Validate status values
+    const validStatuses = [
+      'created',
+      'pending',
+      'hold',
+      'refunded',
+      'expired',
+      'failed',
+      'complete',
+    ];
+    if (status) {
+      const statusArray = Array.isArray(status) ? status : status.split(',');
+      const invalidStatuses = statusArray.filter(
+        (s) => !validStatuses.includes(s.toLowerCase())
+      );
+      if (invalidStatuses.length > 0) {
+        return res.status(400).json({
+          error: 'Invalid status values',
+          message: `Invalid status values: ${invalidStatuses.join(', ')}`,
+          validStatuses,
+        });
+      }
+      params.status = statusArray.map((s) => s.toLowerCase());
+    }
+
+    // Validate offset
+    if (offset !== undefined) {
+      const offsetNum = parseInt(offset);
+      if (isNaN(offsetNum) || offsetNum < 0) {
+        return res.status(400).json({
+          error: 'Invalid offset',
+          message: 'offset must be a non-negative integer (minimum: 0)',
+        });
+      }
+      params.offset = offsetNum;
+    }
+
+    // Validate limit
+    if (limit !== undefined) {
+      const limitNum = parseInt(limit);
+      if (isNaN(limitNum) || limitNum < 1 || limitNum > 100) {
+        return res.status(400).json({
+          error: 'Invalid limit',
+          message: 'limit must be an integer between 1 and 100',
+        });
+      }
+      params.limit = limitNum;
+    }
+
+    const ordersResponse = await changellyClient.getOrders(params);
+    res.json(ordersResponse);
+  } catch (error) {
+    console.error('[Changelly Error] Failed to fetch orders:', {
+      error: error.message,
+      errorType: error.errorType,
+      errorDetails: error.errorDetails,
+      statusCode: error.statusCode,
+      stack: error.stack,
+      query: req.query,
+    });
+
+    // Return appropriate status code based on error
+    const statusCode = error.statusCode || 500;
+
+    // Build error response with details
+    const errorResponse = {
+      error: 'Failed to fetch orders from Changelly',
+      message: error.message,
+    };
+
+    // Add error details if available (helpful for validation errors)
+    if (error.errorType) {
+      errorResponse.errorType = error.errorType;
+    }
+    if (error.errorDetails) {
+      errorResponse.errorDetails = error.errorDetails;
+    }
+
+    res.status(statusCode).json(errorResponse);
+  }
+});
+
+// Get a specific order by order ID
+app.get('/api/changelly/orders/:orderId', async (req, res) => {
+  if (!changellyClient) {
+    return res.status(503).json({
+      error: 'Changelly API not configured',
+      message: 'Changelly API keys are not set in environment variables',
+    });
+  }
+
+  try {
+    const { orderId } = req.params;
+
+    // Validate orderId format (UUID format)
+    if (
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        orderId
+      )
+    ) {
+      return res.status(400).json({
+        error: 'Invalid order ID format',
+        message:
+          'orderId must be a valid UUID format (e.g., 9fcbff98-7388-4b7d-b854-df9288ef35f1)',
+      });
+    }
+
+    // Fetch orders filtered by orderId
+    const params = {
+      orderId: [orderId],
+    };
+
+    const ordersResponse = await changellyClient.getOrders(params);
+
+    // Check if order was found
+    if (!ordersResponse.orders || ordersResponse.orders.length === 0) {
+      return res.status(404).json({
+        error: 'Order not found',
+        message: `Order with ID '${orderId}' was not found`,
+        orderId,
+      });
+    }
+
+    // Return the first (and should be only) order
+    res.json({
+      order: ordersResponse.orders[0],
+      total: ordersResponse.total,
+    });
+  } catch (error) {
+    console.error('[Changelly Error] Failed to fetch order:', {
+      error: error.message,
+      errorType: error.errorType,
+      errorDetails: error.errorDetails,
+      statusCode: error.statusCode,
+      stack: error.stack,
+      orderId: req.params.orderId,
+    });
+
+    // Return appropriate status code based on error
+    const statusCode = error.statusCode || 500;
+
+    // Build error response with details
+    const errorResponse = {
+      error: 'Failed to fetch order from Changelly',
+      message: error.message,
+      orderId: req.params.orderId,
+    };
+
+    // Add error details if available
+    if (error.errorType) {
+      errorResponse.errorType = error.errorType;
+    }
+    if (error.errorDetails) {
+      errorResponse.errorDetails = error.errorDetails;
+    }
+
+    res.status(statusCode).json(errorResponse);
+  }
+});
+
 // Create a crypto purchase order (on-ramp)
 app.post('/api/changelly/orders', async (req, res) => {
   if (!changellyClient) {
@@ -1608,6 +1834,12 @@ app.listen(PORT, () => {
     );
     console.log(
       `Changelly offers (auto-detect): GET http://localhost:${PORT}/api/changelly/offers`
+    );
+    console.log(
+      `Changelly get orders: GET http://localhost:${PORT}/api/changelly/orders`
+    );
+    console.log(
+      `Changelly get order by ID: GET http://localhost:${PORT}/api/changelly/orders/:orderId`
     );
     console.log(
       `Changelly create order: POST http://localhost:${PORT}/api/changelly/orders`

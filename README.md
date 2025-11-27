@@ -18,10 +18,49 @@ Backend server that orchestrates LI.FI swaps. The server fetches swap routes and
    ```
 
 3. **Start the server:**
+   
+   **Option A: Direct Node.js (Development)**
    ```bash
    npm start
    # Or for development with auto-reload:
    npm run dev
+   ```
+   
+   **Option B: PM2 (Production)**
+   
+   Install PM2 globally (if not already installed):
+   ```bash
+   npm install -g pm2
+   ```
+   
+   Start with PM2:
+   ```bash
+   # Production mode
+   npm run pm2:start
+   
+   # Development mode (with auto-restart)
+   npm run pm2:start:dev
+   ```
+   
+   PM2 Management Commands:
+   ```bash
+   npm run pm2:status    # Check status
+   npm run pm2:logs      # View logs
+   npm run pm2:monit     # Monitor resources
+   npm run pm2:restart   # Restart app
+   npm run pm2:stop      # Stop app
+   npm run pm2:delete    # Remove from PM2
+   ```
+   
+   Or use PM2 directly:
+   ```bash
+   pm2 start ecosystem.config.js
+   pm2 logs swap-backend
+   pm2 restart swap-backend
+   pm2 stop swap-backend
+   pm2 delete swap-backend
+   pm2 save  # Save process list for auto-start on reboot
+   pm2 startup  # Generate startup script for system reboot
    ```
 
 ## API Endpoints
