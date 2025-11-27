@@ -178,6 +178,34 @@ export function extractPublicKeyFromPrivate(privateKey) {
 }
 
 /**
+ * Generates a webhook signature for testing purposes
+ * This creates a signature that can be used to test webhook validation
+ *
+ * @param {string} orderId - The order ID to sign
+ * @param {string} privateKey - The RSA private key in PEM format (base64-encoded or direct PEM)
+ * @returns {string} Base64-encoded signature string
+ */
+export function generateWebhookSignature(orderId, privateKey) {
+  if (!orderId || !privateKey) {
+    throw new Error('orderId and privateKey are required');
+  }
+
+  // Create signature payload: {orderId: <orderId>}
+  const signaturePayload = JSON.stringify({ orderId });
+  const payloadBuffer = Buffer.from(signaturePayload);
+
+  // Create private key object
+  const privateKeyObject = createPrivateKeyObject(privateKey);
+
+  // Create signature using RSA-SHA256
+  const signature = crypto
+    .sign('sha256', payloadBuffer, privateKeyObject)
+    .toString('base64');
+
+  return signature;
+}
+
+/**
  * Validates webhook signature from Changelly
  * Based on https://fiat-api.changelly.com/docs/Webhooks-guide/Callbacks-receiving
  *

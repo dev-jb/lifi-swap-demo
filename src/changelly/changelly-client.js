@@ -42,27 +42,95 @@ export class ChangellyClient {
       options.body = JSON.stringify(body);
     }
 
+    // Log request details in development (without sensitive data)
+    if (process.env.NODE_ENV !== 'production') {
+      console.log('[Changelly API] Making request:', {
+        method,
+        url: path,
+        hasSignature: !!options.headers['X-Api-Signature'],
+        hasApiKey: !!options.headers['X-Api-Key'],
+        signatureLength: options.headers['X-Api-Signature']?.length,
+      });
+    }
+
     // Send request
     const response = await fetch(path, options);
 
+    // Get content type to check if response is JSON
+    const contentType = response.headers.get('content-type') || '';
+    const isJson = contentType.includes('application/json');
+
     // Handle errors
     if (!response.ok) {
-      const errorData = await response.json();
+      let errorData = {};
+      let errorMessage = `HTTP ${response.status} ${response.statusText}`;
 
-      // Build detailed error message
-      let errorMessage =
-        errorData.errorMessage || errorData.message || 'Unknown error';
+      // Try to parse JSON error response
+      if (isJson) {
+        try {
+          errorData = await response.json();
+          errorMessage =
+            errorData.errorMessage ||
+            errorData.message ||
+            errorData.error ||
+            errorMessage;
 
-      // Include error details if available (for validation errors, etc.)
-      if (
-        errorData.errorDetails &&
-        Array.isArray(errorData.errorDetails) &&
-        errorData.errorDetails.length > 0
-      ) {
-        const details = errorData.errorDetails
-          .map((detail) => `${detail.cause}: ${detail.value}`)
-          .join('; ');
-        errorMessage += ` | Details: ${details}`;
+          // Include error details if available (for validation errors, etc.)
+          if (
+            errorData.errorDetails &&
+            Array.isArray(errorData.errorDetails) &&
+            errorData.errorDetails.length > 0
+          ) {
+            const details = errorData.errorDetails
+              .map((detail) => `${detail.cause}: ${detail.value}`)
+              .join('; ');
+            errorMessage += ` | Details: ${details}`;
+          }
+        } catch (parseError) {
+          // If JSON parsing fails, try to get text response
+          try {
+            const textResponse = await response.text();
+            console.error(
+              '[Changelly API] Failed to parse error response as JSON:',
+              {
+                status: response.status,
+                contentType,
+                responsePreview: textResponse.substring(0, 200),
+              }
+            );
+            errorMessage += ` | Response: ${textResponse.substring(0, 100)}`;
+          } catch (textError) {
+            // If text parsing also fails, use status message
+            console.error('[Changelly API] Failed to read error response:', {
+              status: response.status,
+              contentType,
+            });
+          }
+        }
+      } else {
+        // Response is not JSON (likely HTML error page)
+        try {
+          const textResponse = await response.text();
+          console.error('[Changelly API] Received non-JSON error response:', {
+            status: response.status,
+            contentType,
+            url: path,
+            responsePreview: textResponse.substring(0, 500),
+          });
+
+          // Try to extract error message from HTML if possible
+          const titleMatch = textResponse.match(/<title>(.*?)<\/title>/i);
+          const h1Match = textResponse.match(/<h1[^>]*>(.*?)<\/h1>/i);
+          if (titleMatch) {
+            errorMessage += ` | ${titleMatch[1]}`;
+          } else if (h1Match) {
+            errorMessage += ` | ${h1Match[1]}`;
+          } else {
+            errorMessage += ` | Received HTML response instead of JSON`;
+          }
+        } catch (textError) {
+          errorMessage += ` | Failed to read response body`;
+        }
       }
 
       const error = new Error(
@@ -74,11 +142,37 @@ export class ChangellyClient {
       error.errorType = errorData.errorType;
       error.errorDetails = errorData.errorDetails;
       error.errorMessage = errorMessage;
+      error.url = path;
 
       throw error;
     }
 
-    return await response.json();
+    // Parse successful JSON response
+    if (!isJson) {
+      const textResponse = await response.text();
+      console.warn('[Changelly API] Received non-JSON response:', {
+        status: response.status,
+        contentType,
+        url: path,
+        responsePreview: textResponse.substring(0, 200),
+      });
+      throw new Error(
+        `Changelly API returned non-JSON response (${contentType}). Expected application/json.`
+      );
+    }
+
+    try {
+      return await response.json();
+    } catch (parseError) {
+      console.error('[Changelly API] Failed to parse JSON response:', {
+        url: path,
+        contentType,
+        error: parseError.message,
+      });
+      throw new Error(
+        `Failed to parse Changelly API response as JSON: ${parseError.message}`
+      );
+    }
   }
 
   /**
@@ -336,6 +430,52 @@ export class ChangellyClient {
     if (params.returnSuccessUrl)
       body.returnSuccessUrl = params.returnSuccessUrl;
     if (params.returnFailedUrl) body.returnFailedUrl = params.returnFailedUrl;
+
+    const response = await this.makeRequest(endpoint, 'POST', body);
+    return response;
+  }
+
+  /**
+   * Create a crypto sell order (off-ramp) and get a redirect URL to the selling page
+   * Off-ramp: Cryptocurrency -> Fiat currency (e.g., ETH -> EUR)
+   *
+   * @param {Object} params - Order creation parameters
+   * @param {string} params.externalOrderId - Order ID provided by you
+   * @param {string} params.externalUserId - User ID provided by you
+   * @param {string} params.providerCode - The Off-Ramp provider code
+   * @param {string} params.currencyFrom - Ticker of the pay-in currency in uppercase (e.g., 'ETH', 'BTC')
+   * @param {string} params.currencyTo - Ticker of the payout currency in uppercase (e.g., 'EUR', 'USD')
+   * @param {number} params.amountFrom - Amount of currency the user is going to pay
+   * @param {string} params.country - Country ISO 3166-1 Alpha-2 code (e.g., 'US', 'FR')
+   * @param {string} params.refundAddress - Recipient refund address
+   * @param {string} [params.state] - State ISO 3166-2 code (required if country is US)
+   * @param {string} [params.ip] - User's IP address
+   * @param {string} [params.paymentMethod] - The payment method code
+   * @param {string} [params.userAgent] - User Agent
+   * @param {Object} [params.metadata] - Metadata object, which can contain any parameters you need
+   * @returns {Promise<Object>} Order object with redirectUrl and order details
+   */
+  async createOffRampOrder(params) {
+    const endpoint = '/v1/sell/orders';
+
+    // Build request body with only provided parameters
+    const body = {
+      externalOrderId: params.externalOrderId,
+      externalUserId: params.externalUserId,
+      providerCode: params.providerCode,
+      currencyFrom: params.currencyFrom,
+      currencyTo: params.currencyTo,
+      amountFrom: params.amountFrom,
+      country: params.country,
+      refundAddress: params.refundAddress,
+    };
+
+    // Add optional parameters if provided
+    if (params.state) body.state = params.state;
+    if (params.ip) body.ip = params.ip;
+    if (params.paymentMethod) body.paymentMethod = params.paymentMethod;
+    if (params.userAgent) body.userAgent = params.userAgent;
+    if (params.metadata) body.metadata = params.metadata;
 
     const response = await this.makeRequest(endpoint, 'POST', body);
     return response;
