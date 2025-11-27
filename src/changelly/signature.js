@@ -101,3 +101,114 @@ export function validatePrivateKey(privateKey) {
     return false;
   }
 }
+
+/**
+ * Creates a public key object from PEM-formatted public key
+ * Handles both base64-encoded keys and direct PEM strings
+ * Similar pattern to createPrivateKeyObject for consistency
+ */
+function createPublicKeyObject(publicKey) {
+  if (!publicKey || publicKey.trim().length === 0) {
+    throw new Error('Public key is empty or not provided');
+  }
+
+  // Check if key is already in PEM format (starts with -----BEGIN)
+  if (publicKey.includes('-----BEGIN')) {
+    // Direct PEM format - use as-is
+    try {
+      return crypto.createPublicKey({
+        key: publicKey,
+        format: 'pem',
+      });
+    } catch (error) {
+      // Try with PKCS1 type
+      return crypto.createPublicKey({
+        key: publicKey,
+        type: 'pkcs1',
+        format: 'pem',
+      });
+    }
+  }
+
+  // Key appears to be base64 encoded (per Changelly docs)
+  // Decode from base64 first
+  try {
+    const decodedKey = Buffer.from(publicKey, 'base64').toString('utf8');
+
+    // Try PKCS1 format (as per Changelly documentation)
+    try {
+      return crypto.createPublicKey({
+        key: decodedKey,
+        type: 'pkcs1',
+        format: 'pem',
+      });
+    } catch (error) {
+      // Fallback: try without type specification
+      return crypto.createPublicKey({
+        key: decodedKey,
+        format: 'pem',
+      });
+    }
+  } catch (error) {
+    // If base64 decoding fails, try treating as direct PEM
+    try {
+      return crypto.createPublicKey({
+        key: publicKey,
+        format: 'pem',
+      });
+    } catch (fallbackError) {
+      throw new Error(
+        `Failed to parse public key. Error: ${error.message || error}. ` +
+          `Make sure your public key is either base64-encoded or in PEM format.`
+      );
+    }
+  }
+}
+
+/**
+ * Extracts the public key from a private key object
+ * This allows deriving the public key from the private key if needed
+ *
+ * @param {string} privateKey - The RSA private key in PEM format
+ * @returns {crypto.KeyObject} Public key object
+ */
+export function extractPublicKeyFromPrivate(privateKey) {
+  const privateKeyObject = createPrivateKeyObject(privateKey);
+  return crypto.createPublicKey(privateKeyObject);
+}
+
+/**
+ * Validates webhook signature from Changelly
+ * Based on https://fiat-api.changelly.com/docs/Webhooks-guide/Callbacks-receiving
+ *
+ * @param {string} signature - Base64-encoded signature from x-callback-signature header
+ * @param {Object} payload - The webhook payload object (must contain orderId)
+ * @param {string} publicKey - The RSA public key in PEM format (base64-encoded or direct PEM)
+ * @returns {boolean} True if signature is valid, false otherwise
+ */
+export function validateWebhookSignature(signature, payload, publicKey) {
+  if (!signature || !payload || !payload.orderId || !publicKey) {
+    return false;
+  }
+
+  try {
+    // Create public key object using the same pattern as private keys
+    const publicKeyObject = createPublicKeyObject(publicKey);
+
+    // Create signature payload: {orderId: <orderId>}
+    const signaturePayload = JSON.stringify({ orderId: payload.orderId });
+    const payloadBuffer = Buffer.from(signaturePayload);
+    const signatureBuffer = Buffer.from(signature, 'base64');
+
+    // Verify signature using RSA-SHA256
+    return crypto.verify(
+      'sha256',
+      payloadBuffer,
+      publicKeyObject,
+      signatureBuffer
+    );
+  } catch (error) {
+    console.error('[Webhook Signature] Validation error:', error);
+    return false;
+  }
+}

@@ -3,6 +3,10 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import { getRoutes, getStepTransaction, config as lifiConfig } from '@lifi/sdk';
 import { ChangellyClient } from './changelly/changelly-client.js';
+import {
+  validateWebhookSignature,
+  extractPublicKeyFromPrivate,
+} from './changelly/signature.js';
 
 dotenv.config();
 
@@ -974,6 +978,35 @@ if (
   );
 }
 
+// In-memory storage for Changelly orders (webhook updates)
+// In production, replace this with a proper database
+const changellyOrders = new Map();
+
+// Helper function to store/update order status
+function updateOrderStatus(orderData) {
+  const orderId = orderData.orderId;
+  const existingOrder = changellyOrders.get(orderId);
+
+  // Merge with existing order data if it exists, otherwise create new
+  const updatedOrder = {
+    ...existingOrder,
+    ...orderData,
+    // Ensure timestamps are preserved
+    createdAt: orderData.createdAt || existingOrder?.createdAt,
+    updatedAt: orderData.updatedAt || new Date().toISOString(),
+  };
+
+  changellyOrders.set(orderId, updatedOrder);
+
+  console.log('[Changelly Order] Status updated:', {
+    orderId,
+    status: updatedOrder.status,
+    externalOrderId: updatedOrder.externalOrderId,
+  });
+
+  return updatedOrder;
+}
+
 // Changelly API endpoints
 // Get list of supported currencies
 app.get('/api/changelly/currencies', async (req, res) => {
@@ -1779,6 +1812,392 @@ app.post('/api/changelly/orders', async (req, res) => {
   }
 });
 
+// Changelly webhook endpoint for receiving order status updates
+// Based on https://fiat-api.changelly.com/docs/Webhooks-guide/Callbacks-receiving
+app.post(
+  '/api/v1/production/callback/changelly-fiat-api-callback',
+  async (req, res) => {
+    try {
+      const apiKey = req.headers['x-callback-api-key'];
+      const signature = req.headers['x-callback-signature'];
+      const payload = req.body;
+
+      // Log incoming webhook (for debugging)
+      console.log('[Changelly Webhook] Received webhook:', {
+        hasApiKey: !!apiKey,
+        hasSignature: !!signature,
+        orderId: payload?.orderId,
+        status: payload?.status,
+        externalOrderId: payload?.externalOrderId,
+        timestamp: new Date().toISOString(),
+      });
+
+      // Verify API key
+      const expectedApiKey = process.env.CHANGELLY_CALLBACK_API_KEY;
+      if (!expectedApiKey) {
+        console.error(
+          '[Changelly Webhook] CHANGELLY_CALLBACK_API_KEY not configured'
+        );
+        return res.status(503).json({
+          status: 'error',
+          message: 'Webhook API key not configured',
+        });
+      }
+
+      if (apiKey !== expectedApiKey) {
+        console.warn('[Changelly Webhook] Invalid API key:', {
+          received: apiKey,
+          expected: expectedApiKey,
+          ip: req.ip,
+        });
+        return res.status(400).json({
+          status: 'error',
+          message: 'Invalid API key',
+        });
+      }
+
+      // Verify signature
+      // Try multiple sources for public key (in order of preference):
+      // 1. CHANGELLY_CALLBACK_PUBLIC_KEY - explicit webhook public key (if Changelly provides separate one)
+      // 2. CHANGELLY_API_PUBLIC_KEY - your API public key (if Changelly uses same key pair for webhooks)
+      // 3. Derive from CHANGELLY_API_PRIVATE_KEY - extract public key from your private key
+      let publicKey =
+        process.env.CHANGELLY_CALLBACK_PUBLIC_KEY ||
+        process.env.CHANGELLY_API_PUBLIC_KEY;
+
+      // If public key not found in env vars, try to derive from private key
+      if (!publicKey && process.env.CHANGELLY_API_PRIVATE_KEY) {
+        try {
+          const publicKeyObject = extractPublicKeyFromPrivate(
+            process.env.CHANGELLY_API_PRIVATE_KEY
+          );
+          // Export public key as PEM string
+          publicKey = publicKeyObject.export({
+            type: 'pkcs1',
+            format: 'pem',
+          });
+          console.log(
+            '[Changelly Webhook] Derived public key from CHANGELLY_API_PRIVATE_KEY for signature verification'
+          );
+        } catch (error) {
+          console.error(
+            '[Changelly Webhook] Failed to derive public key from private key:',
+            error.message
+          );
+        }
+      }
+
+      if (!publicKey) {
+        console.error(
+          '[Changelly Webhook] Public key not found. Tried: CHANGELLY_CALLBACK_PUBLIC_KEY, CHANGELLY_API_PUBLIC_KEY, and derivation from CHANGELLY_API_PRIVATE_KEY'
+        );
+        return res.status(503).json({
+          status: 'error',
+          message:
+            'Webhook public key not configured. Set one of: CHANGELLY_CALLBACK_PUBLIC_KEY, CHANGELLY_API_PUBLIC_KEY, or ensure CHANGELLY_API_PRIVATE_KEY is set.',
+        });
+      }
+
+      if (!signature) {
+        console.warn('[Changelly Webhook] Missing signature header');
+        return res.status(400).json({
+          status: 'error',
+          message: 'Missing signature',
+        });
+      }
+
+      if (!payload || !payload.orderId) {
+        console.warn('[Changelly Webhook] Invalid payload - missing orderId');
+        return res.status(400).json({
+          status: 'error',
+          message: 'Invalid payload - orderId is required',
+        });
+      }
+
+      const isValidSignature = validateWebhookSignature(
+        signature,
+        payload,
+        publicKey
+      );
+
+      if (!isValidSignature) {
+        console.warn('[Changelly Webhook] Invalid signature:', {
+          orderId: payload.orderId,
+          ip: req.ip,
+        });
+        return res.status(400).json({
+          status: 'error',
+          message: 'Invalid signature',
+        });
+      }
+
+      // Store/update order status
+      const updatedOrder = updateOrderStatus(payload);
+
+      console.log('[Changelly Webhook] Order status updated successfully:', {
+        orderId: updatedOrder.orderId,
+        status: updatedOrder.status,
+        externalOrderId: updatedOrder.externalOrderId,
+      });
+
+      // Return success response
+      res.status(200).json({
+        status: 'success',
+      });
+    } catch (error) {
+      console.error('[Changelly Webhook] Error processing webhook:', {
+        error: error.message,
+        stack: error.stack,
+        body: req.body,
+        headers: {
+          'x-callback-api-key': req.headers['x-callback-api-key'],
+          'x-callback-signature': req.headers['x-callback-signature']
+            ? 'present'
+            : 'missing',
+        },
+      });
+
+      // Return error response
+      res.status(500).json({
+        status: 'error',
+        message: 'Internal server error processing webhook',
+      });
+    }
+  }
+);
+
+// Test endpoint for simulating webhooks (development/staging only)
+// ⚠️ SECURITY: Only enabled in non-production environments
+if (process.env.NODE_ENV !== 'production') {
+  app.post('/api/changelly/webhook/test', async (req, res) => {
+    try {
+      const {
+        orderId,
+        status,
+        externalOrderId,
+        externalUserId,
+        providerCode,
+        currencyFrom,
+        currencyTo,
+        amountFrom,
+        country,
+        state,
+        walletAddress,
+        paymentMethod,
+        createdAt,
+        updatedAt,
+        payinAmount,
+        payoutAmount,
+        payinCurrency,
+        payoutCurrency,
+      } = req.body;
+
+      // Validate required fields
+      if (!orderId || !status) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Missing required fields: orderId, status',
+          required: ['orderId', 'status'],
+          received: {
+            orderId: !!orderId,
+            status: !!status,
+          },
+        });
+      }
+
+      // Validate status is a valid Changelly order status
+      const validStatuses = [
+        'created',
+        'pending',
+        'hold',
+        'refunded',
+        'expired',
+        'failed',
+        'complete',
+      ];
+      if (!validStatuses.includes(status.toLowerCase())) {
+        return res.status(400).json({
+          status: 'error',
+          message: `Invalid status: ${status}`,
+          validStatuses,
+        });
+      }
+
+      // Build webhook payload with defaults for missing fields
+      const webhookPayload = {
+        orderId,
+        status: status.toLowerCase(),
+        externalOrderId: externalOrderId || `test_${orderId}`,
+        externalUserId: externalUserId || 'test_user',
+        providerCode: providerCode || 'wert',
+        currencyFrom: currencyFrom || 'USD',
+        currencyTo: currencyTo || 'USDCBASE',
+        amountFrom: amountFrom || '100',
+        country: country || 'US',
+        state: state || null,
+        ip: req.body.ip || null,
+        walletAddress:
+          walletAddress || '0x0000000000000000000000000000000000000000',
+        walletExtraId: req.body.walletExtraId || null,
+        paymentMethod: paymentMethod || 'card',
+        userAgent: req.body.userAgent || null,
+        metadata: req.body.metadata || null,
+        createdAt: createdAt || new Date().toISOString(),
+        updatedAt: updatedAt || new Date().toISOString(),
+        payinAmount: payinAmount || amountFrom || '100',
+        payoutAmount: payoutAmount || '0.1',
+        payinCurrency: payinCurrency || currencyFrom || 'USD',
+        payoutCurrency: payoutCurrency || currencyTo || 'USDCBASE',
+        redirectUrl:
+          req.body.redirectUrl || `https://test-provider.com/order/${orderId}`,
+      };
+
+      console.log('[Changelly Webhook Test] Simulating webhook:', {
+        orderId: webhookPayload.orderId,
+        status: webhookPayload.status,
+        externalOrderId: webhookPayload.externalOrderId,
+        timestamp: new Date().toISOString(),
+      });
+
+      // Update order status in storage (same logic as real webhook)
+      const updatedOrder = updateOrderStatus(webhookPayload);
+
+      console.log('[Changelly Webhook Test] Order status updated:', {
+        orderId: updatedOrder.orderId,
+        status: updatedOrder.status,
+        externalOrderId: updatedOrder.externalOrderId,
+      });
+
+      res.status(200).json({
+        status: 'success',
+        message: 'Test webhook processed',
+        orderId: updatedOrder.orderId,
+        status: updatedOrder.status,
+        externalOrderId: updatedOrder.externalOrderId,
+      });
+    } catch (error) {
+      console.error('[Changelly Webhook Test] Error:', {
+        error: error.message,
+        stack: error.stack,
+        body: req.body,
+      });
+
+      res.status(500).json({
+        status: 'error',
+        message: 'Internal server error processing test webhook',
+        error: error.message,
+      });
+    }
+  });
+
+  console.log(
+    `[Test Mode] Changelly webhook test endpoint enabled: POST http://localhost:${PORT}/api/changelly/webhook/test`
+  );
+}
+
+// Get order status by order ID
+app.get('/api/changelly/orders/:orderId/status', async (req, res) => {
+  try {
+    const { orderId } = req.params;
+
+    // Validate orderId format (UUID format)
+    if (
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        orderId
+      )
+    ) {
+      return res.status(400).json({
+        error: 'Invalid order ID format',
+        message:
+          'orderId must be a valid UUID format (e.g., 9fcbff98-7388-4b7d-b854-df9288ef35f1)',
+      });
+    }
+
+    // Check in-memory storage first
+    const order = changellyOrders.get(orderId);
+
+    if (order) {
+      // Return order status from local storage
+      return res.json({
+        orderId: order.orderId,
+        externalOrderId: order.externalOrderId,
+        externalUserId: order.externalUserId,
+        status: order.status,
+        providerCode: order.providerCode,
+        currencyFrom: order.currencyFrom,
+        currencyTo: order.currencyTo,
+        amountFrom: order.amountFrom,
+        walletAddress: order.walletAddress,
+        createdAt: order.createdAt,
+        updatedAt: order.updatedAt,
+        payinAmount: order.payinAmount,
+        payoutAmount: order.payoutAmount,
+        payinCurrency: order.payinCurrency,
+        payoutCurrency: order.payoutCurrency,
+      });
+    }
+
+    // If not found in local storage, try fetching from Changelly API
+    if (changellyClient) {
+      try {
+        const ordersResponse = await changellyClient.getOrders({
+          orderId: [orderId],
+        });
+
+        if (ordersResponse.orders && ordersResponse.orders.length > 0) {
+          const apiOrder = ordersResponse.orders[0];
+
+          // Store in local storage for future lookups
+          updateOrderStatus(apiOrder);
+
+          return res.json({
+            orderId: apiOrder.orderId,
+            externalOrderId: apiOrder.externalOrderId,
+            externalUserId: apiOrder.externalUserId,
+            status: apiOrder.status,
+            providerCode: apiOrder.providerCode,
+            currencyFrom: apiOrder.currencyFrom,
+            currencyTo: apiOrder.currencyTo,
+            amountFrom: apiOrder.amountFrom,
+            walletAddress: apiOrder.walletAddress,
+            createdAt: apiOrder.createdAt,
+            updatedAt: apiOrder.updatedAt,
+            payinAmount: apiOrder.payinAmount,
+            payoutAmount: apiOrder.payoutAmount,
+            payinCurrency: apiOrder.payinCurrency,
+            payoutCurrency: apiOrder.payoutCurrency,
+          });
+        }
+      } catch (apiError) {
+        console.error(
+          '[Changelly Order Status] Failed to fetch from API:',
+          apiError.message
+        );
+        // Continue to return 404 if API call fails
+      }
+    }
+
+    // Order not found
+    return res.status(404).json({
+      error: 'Order not found',
+      message: `Order with ID '${orderId}' was not found`,
+      orderId,
+      hint: 'Order may not exist or webhook has not been received yet',
+    });
+  } catch (error) {
+    console.error('[Changelly Order Status] Error:', {
+      error: error.message,
+      stack: error.stack,
+      orderId: req.params.orderId,
+    });
+
+    res.status(500).json({
+      error: 'Internal server error',
+      message: error.message,
+    });
+  }
+});
+
 // Helper function to validate URLs
 function isValidUrl(string) {
   try {
@@ -1843,6 +2262,12 @@ app.listen(PORT, () => {
     );
     console.log(
       `Changelly create order: POST http://localhost:${PORT}/api/changelly/orders`
+    );
+    console.log(
+      `Changelly webhook: POST http://localhost:${PORT}/api/v1/production/callback/changelly-fiat-api-callback`
+    );
+    console.log(
+      `Changelly order status: GET http://localhost:${PORT}/api/changelly/orders/:orderId/status`
     );
   }
 });
