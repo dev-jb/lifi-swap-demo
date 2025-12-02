@@ -3,26 +3,23 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import { getRoutes, getStepTransaction, config as lifiConfig } from '@lifi/sdk';
 import { ChangellyClient } from './changelly/changelly-client.js';
-import {
-  validateWebhookSignature,
-  extractPublicKeyFromPrivate,
-  generateWebhookSignature,
-} from './changelly/signature.js';
+// import {
+//   validateWebhookSignature,
+//   extractPublicKeyFromPrivate,
+//   generateWebhookSignature,
+// } from './changelly/signature.js';
 
 dotenv.config();
 
-// Configure LI.FI SDK with API key if provided (optional but recommended for higher rate limits)
+// Configure LI.FI SDK with API key
 if (process.env.LIFI_API_KEY) {
   lifiConfig.set({
     apiKey: process.env.LIFI_API_KEY,
     integrator: 'swap-backend',
   });
-  console.log('LI.FI API key configured (higher rate limits enabled)');
+  console.log('LI.FI API key configured');
 } else {
-  console.log('LI.FI API key not set - using free tier rate limits');
-  console.log(
-    '   For production, set LIFI_API_KEY in .env (request at: https://portal.li.fi)'
-  );
+  console.log('LI.FI API key not set');
 }
 
 const app = express();
@@ -31,6 +28,52 @@ const PORT = process.env.PORT || 3000;
 // Middleware
 app.use(cors());
 app.use(express.json());
+
+// Initialize Changelly client if API keys are provided
+let changellyClient = null;
+if (
+  process.env.CHANGELLY_API_PUBLIC_KEY &&
+  process.env.CHANGELLY_API_PRIVATE_KEY
+) {
+  changellyClient = new ChangellyClient({
+    apiPublicKey: process.env.CHANGELLY_API_PUBLIC_KEY,
+    apiPrivateKey: process.env.CHANGELLY_API_PRIVATE_KEY,
+  });
+  console.log('Changelly API client initialized');
+} else {
+  console.log('Changelly API keys not set');
+}
+
+// NOTE: *****************************
+// In-memory storage for Changelly orders (webhook updates)
+// replace this with a proper database
+// *****************************
+const changellyOrders = new Map();
+
+// Helper function to store/update order status
+function updateOrderStatus(orderData) {
+  const orderId = orderData.orderId;
+  const existingOrder = changellyOrders.get(orderId);
+
+  // Merge with existing order data if it exists, otherwise create new
+  const updatedOrder = {
+    ...existingOrder,
+    ...orderData,
+    // Ensure timestamps are preserved
+    createdAt: orderData.createdAt || existingOrder?.createdAt,
+    updatedAt: orderData.updatedAt || new Date().toISOString(),
+  };
+
+  changellyOrders.set(orderId, updatedOrder);
+
+  console.log('[Changelly Order] Status updated:', {
+    orderId,
+    status: updatedOrder.status,
+    externalOrderId: updatedOrder.externalOrderId,
+  });
+
+  return updatedOrder;
+}
 
 // Helper function to calculate auto slippage based on route characteristics
 const calculateAutoSlippage = (route) => {
@@ -160,7 +203,6 @@ app.post('/api/swap/route', async (req, res) => {
     }
 
     // Validate addresses
-    // Note: Native tokens (like HYPE) use 0x0000...0000, which is valid
     if (
       !/^0x[a-fA-F0-9]{40}$/.test(fromToken) ||
       !/^0x[a-fA-F0-9]{40}$/.test(toToken)
@@ -170,30 +212,11 @@ app.post('/api/swap/route', async (req, res) => {
       });
     }
 
-    // If swapping native token (zero address), validate it's allowed
-    // For HYPE -> USDT0: HYPE (fromToken) can be zero address (native), USDT0 (toToken) cannot be
-    const isFromNative =
-      fromToken === '0x0000000000000000000000000000000000000000';
-    const isToNative = toToken === '0x0000000000000000000000000000000000000000';
-
-    if (isToNative && !isFromNative) {
-      return res.status(400).json({
-        error: 'Cannot swap to native token (toToken cannot be zero address)',
-      });
-    }
-
     if (!/^0x[a-fA-F0-9]{40}$/.test(fromAddress)) {
       return res.status(400).json({
         error: 'Invalid wallet address format',
       });
     }
-
-    // Validate chainId (HyperEVM = 999)
-    // if (chainId !== 999) {
-    //   return res.status(400).json({
-    //     error: 'Only HyperEVM (chainId: 999) is supported',
-    //   });
-    // }
 
     // Validate amount
     const amount = BigInt(amountWei);
@@ -364,6 +387,7 @@ app.post('/api/swap/route', async (req, res) => {
     // Extract transactions from route steps
     // Note: getRoutes() returns route estimates. We need to call getStepTransaction()
     // to get the actual transaction requests for each step
+    // Look into https://docs.li.fi/api-reference/advanced/populate-a-step-with-transaction-data for step transaction
     const transactions = [];
 
     for (const step of steps) {
@@ -496,7 +520,7 @@ app.post('/api/swap/route', async (req, res) => {
 // - Solvers/Relayers handle execution without requiring native tokens from users
 // - Privy paymaster will sponsor gas fees
 // - Users don't need native tokens to execute bridge transactions
-// - Supports any Intent-based bridge (not limited to AcrossV4)
+// - Supports any Intent-based bridge
 app.post('/api/bridge/route', async (req, res) => {
   // Log incoming request
   console.log('[API Request] Incoming bridge route request:', {
@@ -562,8 +586,9 @@ app.post('/api/bridge/route', async (req, res) => {
       return res.status(400).json(errorResponse);
     }
 
-    // For bridge, destination chain is required (default to Arbitrum if not provided)
-    const destinationChainId = toChainId || 42161; // Arbitrum
+    // For bridge, destination chain is required (default to HyperEVM if not provided)
+    // Need to fetch the destination chain id and address from the database
+    const destinationChainId = toChainId || 999; // HyperEVM
     const destinationAddress = toAddress || fromAddress;
 
     // Validate addresses
@@ -587,21 +612,6 @@ app.post('/api/bridge/route', async (req, res) => {
         error: 'Invalid destination wallet address format',
       });
     }
-
-    // Validate chainId (HyperEVM = 999 for source chain)
-    // if (sourceChainId !== 999) {
-    //   return res.status(400).json({
-    //     error: 'Only HyperEVM (chainId: 999) is supported as source chain',
-    //   });
-    // }
-
-    // Validate destination chainId (Arbitrum = 42161)
-    // if (destinationChainId !== 42161) {
-    //   return res.status(400).json({
-    //     error:
-    //       'Only Arbitrum (chainId: 42161) is supported as destination chain',
-    //   });
-    // }
 
     // Ensure this is actually a bridge (different chains)
     if (sourceChainId === destinationChainId) {
@@ -959,55 +969,6 @@ app.post('/api/bridge/route', async (req, res) => {
   }
 });
 
-// Initialize Changelly client if API keys are provided
-let changellyClient = null;
-if (
-  process.env.CHANGELLY_API_PUBLIC_KEY &&
-  process.env.CHANGELLY_API_PRIVATE_KEY
-) {
-  changellyClient = new ChangellyClient({
-    apiPublicKey: process.env.CHANGELLY_API_PUBLIC_KEY,
-    apiPrivateKey: process.env.CHANGELLY_API_PRIVATE_KEY,
-  });
-  console.log('Changelly API client initialized');
-} else {
-  console.log(
-    'Changelly API keys not set - Changelly endpoints will be disabled'
-  );
-  console.log(
-    '   To enable Changelly, set CHANGELLY_API_PUBLIC_KEY and CHANGELLY_API_PRIVATE_KEY in .env'
-  );
-}
-
-// In-memory storage for Changelly orders (webhook updates)
-// In production, replace this with a proper database
-const changellyOrders = new Map();
-
-// Helper function to store/update order status
-function updateOrderStatus(orderData) {
-  const orderId = orderData.orderId;
-  const existingOrder = changellyOrders.get(orderId);
-
-  // Merge with existing order data if it exists, otherwise create new
-  const updatedOrder = {
-    ...existingOrder,
-    ...orderData,
-    // Ensure timestamps are preserved
-    createdAt: orderData.createdAt || existingOrder?.createdAt,
-    updatedAt: orderData.updatedAt || new Date().toISOString(),
-  };
-
-  changellyOrders.set(orderId, updatedOrder);
-
-  console.log('[Changelly Order] Status updated:', {
-    orderId,
-    status: updatedOrder.status,
-    externalOrderId: updatedOrder.externalOrderId,
-  });
-
-  return updatedOrder;
-}
-
 // Changelly API endpoints
 // Get list of supported currencies
 app.get('/api/changelly/currencies', async (req, res) => {
@@ -1037,6 +998,63 @@ app.get('/api/changelly/currencies', async (req, res) => {
       error: 'Failed to fetch currencies from Changelly',
       message: error.message,
     });
+  }
+});
+
+// Get list of available countries
+app.get('/api/changelly/countries', async (req, res) => {
+  if (!changellyClient) {
+    return res.status(503).json({
+      error: 'Changelly API not configured',
+      message: 'Changelly API keys are not set in environment variables',
+    });
+  }
+
+  try {
+    const { providerCode, supportedFlow } = req.query;
+    const params = {};
+    if (providerCode) params.providerCode = providerCode;
+    if (supportedFlow) {
+      // Validate supportedFlow value
+      if (supportedFlow !== 'buy' && supportedFlow !== 'sell') {
+        return res.status(400).json({
+          error: 'Invalid supportedFlow',
+          message: 'supportedFlow must be either "buy" or "sell"',
+        });
+      }
+      params.supportedFlow = supportedFlow;
+    }
+
+    const countries = await changellyClient.getAvailableCountries(params);
+    res.json(countries);
+  } catch (error) {
+    console.error('[Changelly Error] Failed to fetch available countries:', {
+      error: error.message,
+      errorType: error.errorType,
+      errorDetails: error.errorDetails,
+      statusCode: error.statusCode,
+      stack: error.stack,
+      query: req.query,
+    });
+
+    // Return appropriate status code based on error
+    const statusCode = error.statusCode || 500;
+
+    // Build error response with details
+    const errorResponse = {
+      error: 'Failed to fetch available countries from Changelly',
+      message: error.message,
+    };
+
+    // Add error details if available (helpful for validation errors)
+    if (error.errorType) {
+      errorResponse.errorType = error.errorType;
+    }
+    if (error.errorDetails) {
+      errorResponse.errorDetails = error.errorDetails;
+    }
+
+    res.status(statusCode).json(errorResponse);
   }
 });
 
@@ -1080,7 +1098,7 @@ app.get('/api/changelly/currencies/:ticker', async (req, res) => {
 });
 
 // Get on-ramp offers (buying crypto with fiat)
-// Example: EUR -> ETH (buying Ethereum with Euros)
+// Example: EUR -> USDC (buying USDC with Euros)
 app.get('/api/changelly/onramp/offers', async (req, res) => {
   if (!changellyClient) {
     return res.status(503).json({
@@ -1185,7 +1203,7 @@ app.get('/api/changelly/onramp/offers', async (req, res) => {
 });
 
 // Get off-ramp offers (selling crypto for fiat)
-// Example: ETH -> EUR (selling Ethereum for Euros)
+// Example: USDC -> EUR (selling USDC for Euros)
 app.get('/api/changelly/offramp/offers', async (req, res) => {
   if (!changellyClient) {
     return res.status(503).json({
@@ -1310,7 +1328,6 @@ app.get('/api/changelly/offramp/offers', async (req, res) => {
       message: error.message,
     };
 
-    // Add error details if available (helpful for validation errors)
     if (error.errorType) {
       errorResponse.errorType = error.errorType;
     }
@@ -1322,254 +1339,252 @@ app.get('/api/changelly/offramp/offers', async (req, res) => {
   }
 });
 
-// Legacy endpoint for backward compatibility
-// Automatically detects on-ramp vs off-ramp based on currency types
-app.get('/api/changelly/offers', async (req, res) => {
-  if (!changellyClient) {
-    return res.status(503).json({
-      error: 'Changelly API not configured',
-      message: 'Changelly API keys are not set in environment variables',
-    });
-  }
+// app.get('/api/changelly/offers', async (req, res) => {
+//   if (!changellyClient) {
+//     return res.status(503).json({
+//       error: 'Changelly API not configured',
+//       message: 'Changelly API keys are not set in environment variables',
+//     });
+//   }
 
-  try {
-    const { currencyFrom, currencyTo } = req.query;
+//   try {
+//     const { currencyFrom, currencyTo } = req.query;
 
-    if (!currencyFrom || !currencyTo) {
-      return res.status(400).json({
-        error: 'Missing currency parameters',
-        message: 'currencyFrom and currencyTo are required',
-        hint: 'Use /api/changelly/onramp/offers for fiat->crypto or /api/changelly/offramp/offers for crypto->fiat',
-      });
-    }
+//     if (!currencyFrom || !currencyTo) {
+//       return res.status(400).json({
+//         error: 'Missing currency parameters',
+//         message: 'currencyFrom and currencyTo are required',
+//         hint: 'Use /api/changelly/onramp/offers for fiat->crypto or /api/changelly/offramp/offers for crypto->fiat',
+//       });
+//     }
 
-    // Detect flow type based on currency types
-    // Common fiat currencies (ISO4217)
-    const fiatCurrencies = [
-      'EUR',
-      'USD',
-      'GBP',
-      'JPY',
-      'AUD',
-      'CAD',
-      'CHF',
-      'CNY',
-      'SEK',
-      'NZD',
-      'MXN',
-      'SGD',
-      'HKD',
-      'NOK',
-      'TRY',
-      'RUB',
-      'INR',
-      'BRL',
-      'ZAR',
-      'KRW',
-    ];
-    const isFromFiat = fiatCurrencies.includes(currencyFrom.toUpperCase());
-    const isToFiat = fiatCurrencies.includes(currencyTo.toUpperCase());
+//     // Detect flow type based on currency types
+//     // Common fiat currencies (ISO4217)
+//     const fiatCurrencies = [
+//       'EUR',
+//       'USD',
+//       'GBP',
+//       'JPY',
+//       'AUD',
+//       'CAD',
+//       'CHF',
+//       'CNY',
+//       'SEK',
+//       'NZD',
+//       'MXN',
+//       'SGD',
+//       'HKD',
+//       'NOK',
+//       'TRY',
+//       'RUB',
+//       'INR',
+//       'BRL',
+//       'ZAR',
+//       'KRW',
+//     ];
+//     const isFromFiat = fiatCurrencies.includes(currencyFrom.toUpperCase());
+//     const isToFiat = fiatCurrencies.includes(currencyTo.toUpperCase());
 
-    if (isFromFiat && !isToFiat) {
-      // On-ramp: fiat -> crypto
-      // Redirect to on-ramp endpoint by calling the handler logic
-      const onRampParams = { ...req.query };
-      const offers = await changellyClient.getOnRampOffers(onRampParams);
-      return res.json(offers);
-    } else if (!isFromFiat && isToFiat) {
-      // Off-ramp: crypto -> fiat
-      // Redirect to off-ramp endpoint by calling the handler logic
-      const offRampParams = { ...req.query };
-      const offers = await changellyClient.getOffRampOffers(offRampParams);
-      return res.json(offers);
-    } else {
-      return res.status(400).json({
-        error: 'Invalid currency pair',
-        message:
-          'Cannot determine flow type. Use /api/changelly/onramp/offers for fiat->crypto or /api/changelly/offramp/offers for crypto->fiat',
-        hint: 'currencyFrom should be fiat (EUR, USD, etc.) and currencyTo should be crypto (ETH, BTC, etc.) for on-ramp, or vice versa for off-ramp',
-        received: {
-          currencyFrom,
-          currencyTo,
-          detectedFromFiat: isFromFiat,
-          detectedToFiat: isToFiat,
-        },
-      });
-    }
-  } catch (error) {
-    console.error('[Changelly Error] Failed to route offers request:', {
-      error: error.message,
-      errorType: error.errorType,
-      errorDetails: error.errorDetails,
-      statusCode: error.statusCode,
-      stack: error.stack,
-      query: req.query,
-    });
+//     if (isFromFiat && !isToFiat) {
+//       // On-ramp: fiat -> crypto
+//       // Redirect to on-ramp endpoint by calling the handler logic
+//       const onRampParams = { ...req.query };
+//       const offers = await changellyClient.getOnRampOffers(onRampParams);
+//       return res.json(offers);
+//     } else if (!isFromFiat && isToFiat) {
+//       // Off-ramp: crypto -> fiat
+//       // Redirect to off-ramp endpoint by calling the handler logic
+//       const offRampParams = { ...req.query };
+//       const offers = await changellyClient.getOffRampOffers(offRampParams);
+//       return res.json(offers);
+//     } else {
+//       return res.status(400).json({
+//         error: 'Invalid currency pair',
+//         message:
+//           'Cannot determine flow type. Use /api/changelly/onramp/offers for fiat->crypto or /api/changelly/offramp/offers for crypto->fiat',
+//         hint: 'currencyFrom should be fiat (EUR, USD, etc.) and currencyTo should be crypto (ETH, BTC, etc.) for on-ramp, or vice versa for off-ramp',
+//         received: {
+//           currencyFrom,
+//           currencyTo,
+//           detectedFromFiat: isFromFiat,
+//           detectedToFiat: isToFiat,
+//         },
+//       });
+//     }
+//   } catch (error) {
+//     console.error('[Changelly Error] Failed to route offers request:', {
+//       error: error.message,
+//       errorType: error.errorType,
+//       errorDetails: error.errorDetails,
+//       statusCode: error.statusCode,
+//       stack: error.stack,
+//       query: req.query,
+//     });
 
-    const statusCode = error.statusCode || 500;
-    const errorResponse = {
-      error: 'Failed to process offers request',
-      message: error.message,
-    };
+//     const statusCode = error.statusCode || 500;
+//     const errorResponse = {
+//       error: 'Failed to process offers request',
+//       message: error.message,
+//     };
 
-    if (error.errorType) {
-      errorResponse.errorType = error.errorType;
-    }
-    if (error.errorDetails) {
-      errorResponse.errorDetails = error.errorDetails;
-    }
+//     if (error.errorType) {
+//       errorResponse.errorType = error.errorType;
+//     }
+//     if (error.errorDetails) {
+//       errorResponse.errorDetails = error.errorDetails;
+//     }
 
-    res.status(statusCode).json(errorResponse);
-  }
-});
+//     res.status(statusCode).json(errorResponse);
+//   }
+// });
 
 // Get orders by a partner key (with optional filters)
-app.get('/api/changelly/orders', async (req, res) => {
-  if (!changellyClient) {
-    return res.status(503).json({
-      error: 'Changelly API not configured',
-      message: 'Changelly API keys are not set in environment variables',
-    });
-  }
+// app.get('/api/changelly/orders', async (req, res) => {
+//   if (!changellyClient) {
+//     return res.status(503).json({
+//       error: 'Changelly API not configured',
+//       message: 'Changelly API keys are not set in environment variables',
+//     });
+//   }
 
-  try {
-    const {
-      startDate,
-      endDate,
-      orderId,
-      externalUserId,
-      externalOrderId,
-      status,
-      offset,
-      limit,
-    } = req.query;
+//   try {
+//     const {
+//       startDate,
+//       endDate,
+//       orderId,
+//       externalUserId,
+//       externalOrderId,
+//       status,
+//       offset,
+//       limit,
+//     } = req.query;
 
-    // Build params object
-    const params = {};
+//     // Build params object
+//     const params = {};
 
-    // Handle date parameters
-    if (startDate) {
-      // Validate ISO date format
-      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(startDate)) {
-        return res.status(400).json({
-          error: 'Invalid startDate format',
-          message:
-            'startDate must be in ISO 8601 format in UTC time zone (e.g., 2025-09-18T11:00:00.000Z)',
-        });
-      }
-      params.startDate = startDate;
-    }
+//     // Handle date parameters
+//     if (startDate) {
+//       // Validate ISO date format
+//       if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(startDate)) {
+//         return res.status(400).json({
+//           error: 'Invalid startDate format',
+//           message:
+//             'startDate must be in ISO 8601 format in UTC time zone (e.g., 2025-09-18T11:00:00.000Z)',
+//         });
+//       }
+//       params.startDate = startDate;
+//     }
 
-    if (endDate) {
-      // Validate ISO date format
-      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(endDate)) {
-        return res.status(400).json({
-          error: 'Invalid endDate format',
-          message:
-            'endDate must be in ISO 8601 format in UTC time zone (e.g., 2025-09-18T11:00:00.000Z)',
-        });
-      }
-      params.endDate = endDate;
-    }
+//     if (endDate) {
+//       // Validate ISO date format
+//       if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(endDate)) {
+//         return res.status(400).json({
+//           error: 'Invalid endDate format',
+//           message:
+//             'endDate must be in ISO 8601 format in UTC time zone (e.g., 2025-09-18T11:00:00.000Z)',
+//         });
+//       }
+//       params.endDate = endDate;
+//     }
 
-    // Handle array parameters (can be comma-separated strings or arrays)
-    if (orderId) {
-      params.orderId = Array.isArray(orderId) ? orderId : orderId.split(',');
-    }
+//     // Handle array parameters (can be comma-separated strings or arrays)
+//     if (orderId) {
+//       params.orderId = Array.isArray(orderId) ? orderId : orderId.split(',');
+//     }
 
-    if (externalUserId) {
-      params.externalUserId = Array.isArray(externalUserId)
-        ? externalUserId
-        : externalUserId.split(',');
-    }
+//     if (externalUserId) {
+//       params.externalUserId = Array.isArray(externalUserId)
+//         ? externalUserId
+//         : externalUserId.split(',');
+//     }
 
-    if (externalOrderId) {
-      params.externalOrderId = Array.isArray(externalOrderId)
-        ? externalOrderId
-        : externalOrderId.split(',');
-    }
+//     if (externalOrderId) {
+//       params.externalOrderId = Array.isArray(externalOrderId)
+//         ? externalOrderId
+//         : externalOrderId.split(',');
+//     }
 
-    // Validate status values
-    const validStatuses = [
-      'created',
-      'pending',
-      'hold',
-      'refunded',
-      'expired',
-      'failed',
-      'complete',
-    ];
-    if (status) {
-      const statusArray = Array.isArray(status) ? status : status.split(',');
-      const invalidStatuses = statusArray.filter(
-        (s) => !validStatuses.includes(s.toLowerCase())
-      );
-      if (invalidStatuses.length > 0) {
-        return res.status(400).json({
-          error: 'Invalid status values',
-          message: `Invalid status values: ${invalidStatuses.join(', ')}`,
-          validStatuses,
-        });
-      }
-      params.status = statusArray.map((s) => s.toLowerCase());
-    }
+//     // Validate status values
+//     const validStatuses = [
+//       'created',
+//       'pending',
+//       'hold',
+//       'refunded',
+//       'expired',
+//       'failed',
+//       'complete',
+//     ];
+//     if (status) {
+//       const statusArray = Array.isArray(status) ? status : status.split(',');
+//       const invalidStatuses = statusArray.filter(
+//         (s) => !validStatuses.includes(s.toLowerCase())
+//       );
+//       if (invalidStatuses.length > 0) {
+//         return res.status(400).json({
+//           error: 'Invalid status values',
+//           message: `Invalid status values: ${invalidStatuses.join(', ')}`,
+//           validStatuses,
+//         });
+//       }
+//       params.status = statusArray.map((s) => s.toLowerCase());
+//     }
 
-    // Validate offset
-    if (offset !== undefined) {
-      const offsetNum = parseInt(offset);
-      if (isNaN(offsetNum) || offsetNum < 0) {
-        return res.status(400).json({
-          error: 'Invalid offset',
-          message: 'offset must be a non-negative integer (minimum: 0)',
-        });
-      }
-      params.offset = offsetNum;
-    }
+//     // Validate offset
+//     if (offset !== undefined) {
+//       const offsetNum = parseInt(offset);
+//       if (isNaN(offsetNum) || offsetNum < 0) {
+//         return res.status(400).json({
+//           error: 'Invalid offset',
+//           message: 'offset must be a non-negative integer (minimum: 0)',
+//         });
+//       }
+//       params.offset = offsetNum;
+//     }
 
-    // Validate limit
-    if (limit !== undefined) {
-      const limitNum = parseInt(limit);
-      if (isNaN(limitNum) || limitNum < 1 || limitNum > 100) {
-        return res.status(400).json({
-          error: 'Invalid limit',
-          message: 'limit must be an integer between 1 and 100',
-        });
-      }
-      params.limit = limitNum;
-    }
+//     // Validate limit
+//     if (limit !== undefined) {
+//       const limitNum = parseInt(limit);
+//       if (isNaN(limitNum) || limitNum < 1 || limitNum > 100) {
+//         return res.status(400).json({
+//           error: 'Invalid limit',
+//           message: 'limit must be an integer between 1 and 100',
+//         });
+//       }
+//       params.limit = limitNum;
+//     }
 
-    const ordersResponse = await changellyClient.getOrders(params);
-    res.json(ordersResponse);
-  } catch (error) {
-    console.error('[Changelly Error] Failed to fetch orders:', {
-      error: error.message,
-      errorType: error.errorType,
-      errorDetails: error.errorDetails,
-      statusCode: error.statusCode,
-      stack: error.stack,
-      query: req.query,
-    });
+//     const ordersResponse = await changellyClient.getOrders(params);
+//     res.json(ordersResponse);
+//   } catch (error) {
+//     console.error('[Changelly Error] Failed to fetch orders:', {
+//       error: error.message,
+//       errorType: error.errorType,
+//       errorDetails: error.errorDetails,
+//       statusCode: error.statusCode,
+//       stack: error.stack,
+//       query: req.query,
+//     });
 
-    // Return appropriate status code based on error
-    const statusCode = error.statusCode || 500;
+//     // Return appropriate status code based on error
+//     const statusCode = error.statusCode || 500;
 
-    // Build error response with details
-    const errorResponse = {
-      error: 'Failed to fetch orders from Changelly',
-      message: error.message,
-    };
+//     // Build error response with details
+//     const errorResponse = {
+//       error: 'Failed to fetch orders from Changelly',
+//       message: error.message,
+//     };
 
-    // Add error details if available (helpful for validation errors)
-    if (error.errorType) {
-      errorResponse.errorType = error.errorType;
-    }
-    if (error.errorDetails) {
-      errorResponse.errorDetails = error.errorDetails;
-    }
+//     // Add error details if available (helpful for validation errors)
+//     if (error.errorType) {
+//       errorResponse.errorType = error.errorType;
+//     }
+//     if (error.errorDetails) {
+//       errorResponse.errorDetails = error.errorDetails;
+//     }
 
-    res.status(statusCode).json(errorResponse);
-  }
-});
+//     res.status(statusCode).json(errorResponse);
+//   }
+// });
 
 // Get a specific order by order ID
 app.get('/api/changelly/orders/:orderId', async (req, res) => {
@@ -1952,7 +1967,6 @@ app.post('/api/changelly/offramp/orders', async (req, res) => {
       message: errorMessage,
     };
 
-    // Add error details if available (helpful for validation errors)
     if (error.errorType) {
       errorResponse.errorType = error.errorType;
     }
@@ -1984,7 +1998,7 @@ app.post(
         timestamp: new Date().toISOString(),
       });
 
-      // Step 1: Verify API key first (as per Changelly sample code)
+      // Step 1: Verify API key first
       const expectedApiKey = process.env.CHANGELLY_API_PUBLIC_KEY;
       if (!expectedApiKey) {
         console.error(
@@ -2008,12 +2022,12 @@ app.post(
         });
       }
 
-      // Step 2: Verify signature (as per Changelly sample code)
-      // Get public key for signature verification
-      // Try multiple sources for public key (in order of preference):
-      // 1. CHANGELLY_CALLBACK_PUBLIC_KEY - explicit webhook public key (if Changelly provides separate one)
-      // 2. CHANGELLY_API_PUBLIC_KEY - your API public key (if Changelly uses same key pair for webhooks)
-      // 3. Derive from CHANGELLY_API_PRIVATE_KEY - extract public key from your private key
+      // Step 2: Verify signature
+      // *********************************************************************************
+      // TESTING: Signature verification disabled for manual testing
+      // *********************************************************************************
+      // TODO: Re-enable signature verification
+      /*
       let publicKey =
         process.env.CHANGELLY_CALLBACK_PUBLIC_KEY ||
         process.env.CHANGELLY_API_PUBLIC_KEY;
@@ -2042,12 +2056,12 @@ app.post(
 
       if (!publicKey) {
         console.error(
-          '[Changelly Webhook] Public key not found. Tried: CHANGELLY_CALLBACK_PUBLIC_KEY, CHANGELLY_API_PUBLIC_KEY, and derivation from CHANGELLY_API_PRIVATE_KEY'
+          '[Changelly Webhook] Public key not found.'
         );
         return res.status(503).json({
           status: 'error',
           message:
-            'Webhook public key not configured. Set one of: CHANGELLY_CALLBACK_PUBLIC_KEY, CHANGELLY_API_PUBLIC_KEY, or ensure CHANGELLY_API_PRIVATE_KEY is set.',
+            'Webhook public key not configured.',
         });
       }
 
@@ -2066,18 +2080,18 @@ app.post(
       const signaturePayload = JSON.stringify({ orderId: payload.orderId });
 
       // Debug: Log signature details in development
-      if (process.env.NODE_ENV !== 'production') {
-        console.log('[Changelly Webhook] Signature verification:', {
-          orderId: payload.orderId,
-          signaturePayload,
-          signatureLength: signature?.length,
-          publicKeySource: process.env.CHANGELLY_CALLBACK_PUBLIC_KEY
-            ? 'CALLBACK_PUBLIC_KEY'
-            : process.env.CHANGELLY_API_PUBLIC_KEY
-            ? 'API_PUBLIC_KEY'
-            : 'derived from PRIVATE_KEY',
-        });
-      }
+
+      console.log('[Changelly Webhook] Signature verification:', {
+        orderId: payload.orderId,
+        signaturePayload,
+        signatureLength: signature?.length,
+        publicKeySource: process.env.CHANGELLY_CALLBACK_PUBLIC_KEY
+          ? 'CALLBACK_PUBLIC_KEY'
+          : process.env.CHANGELLY_API_PUBLIC_KEY
+          ? 'API_PUBLIC_KEY'
+          : 'derived from PRIVATE_KEY',
+      });
+
 
       const isValidSignature = validateWebhookSignature(
         signature,
@@ -2091,17 +2105,28 @@ app.post(
           ip: req.ip,
           signatureLength: signature?.length,
           publicKeyAvailable: !!publicKey,
-          // In development, suggest testing with generate-signature endpoint
-          ...(process.env.NODE_ENV !== 'production' && {
-            suggestion:
-              'Use POST /api/changelly/webhook/generate-signature to generate a valid test signature',
-          }),
         });
         return res.status(400).json({
           status: 'error',
           message: 'Invalid signature',
         });
       }
+      */
+
+      // *********************************************************************************
+      // FOR TESTING ONLY: Only validate that orderId exists (signature check disabled)
+      // *********************************************************************************
+      if (!payload || !payload.orderId) {
+        console.warn('[Changelly Webhook] Invalid payload - missing orderId');
+        return res.status(400).json({
+          status: 'error',
+          message: 'Invalid payload - orderId is required',
+        });
+      }
+
+      console.log(
+        '[Changelly Webhook] Signature verification SKIPPED (testing mode)'
+      );
 
       // Store/update order status
       const updatedOrder = updateOrderStatus(payload);
@@ -2139,303 +2164,180 @@ app.post(
 );
 
 // Test endpoint for simulating webhooks (development/staging only)
-// ⚠️ SECURITY: Only enabled in non-production environments
-if (process.env.NODE_ENV !== 'production') {
-  app.post('/api/changelly/webhook/test', async (req, res) => {
-    try {
-      const {
-        orderId,
-        status,
-        externalOrderId,
-        externalUserId,
-        providerCode,
-        currencyFrom,
-        currencyTo,
-        amountFrom,
-        country,
-        state,
-        walletAddress,
-        paymentMethod,
-        createdAt,
-        updatedAt,
-        payinAmount,
-        payoutAmount,
-        payinCurrency,
-        payoutCurrency,
-      } = req.body;
+// SECURITY: Only enabled in non-production environments
+// if (process.env.NODE_ENV !== 'production') {
 
-      // Validate required fields
-      if (!orderId || !status) {
-        return res.status(400).json({
-          status: 'error',
-          message: 'Missing required fields: orderId, status',
-          required: ['orderId', 'status'],
-          received: {
-            orderId: !!orderId,
-            status: !!status,
-          },
-        });
-      }
+//   // Test endpoint to generate sample webhook signatures
+//   // app.post('/api/changelly/webhook/generate-signature', async (req, res) => {
+//   //   try {
+//   //     const { orderId } = req.body;
 
-      // Validate status is a valid Changelly order status
-      const validStatuses = [
-        'created',
-        'pending',
-        'hold',
-        'refunded',
-        'expired',
-        'failed',
-        'complete',
-      ];
-      if (!validStatuses.includes(status.toLowerCase())) {
-        return res.status(400).json({
-          status: 'error',
-          message: `Invalid status: ${status}`,
-          validStatuses,
-        });
-      }
+//   //     if (!orderId) {
+//   //       return res.status(400).json({
+//   //         status: 'error',
+//   //         message: 'orderId is required',
+//   //       });
+//   //     }
 
-      // Build webhook payload with defaults for missing fields
-      const webhookPayload = {
-        orderId,
-        status: status.toLowerCase(),
-        externalOrderId: externalOrderId || `test_${orderId}`,
-        externalUserId: externalUserId || 'test_user',
-        providerCode: providerCode || 'wert',
-        currencyFrom: currencyFrom || 'USD',
-        currencyTo: currencyTo || 'USDCBASE',
-        amountFrom: amountFrom || '100',
-        country: country || 'US',
-        state: state || null,
-        ip: req.body.ip || null,
-        walletAddress:
-          walletAddress || '0x0000000000000000000000000000000000000000',
-        walletExtraId: req.body.walletExtraId || null,
-        paymentMethod: paymentMethod || 'card',
-        userAgent: req.body.userAgent || null,
-        metadata: req.body.metadata || null,
-        createdAt: createdAt || new Date().toISOString(),
-        updatedAt: updatedAt || new Date().toISOString(),
-        payinAmount: payinAmount || amountFrom || '100',
-        payoutAmount: payoutAmount || '0.1',
-        payinCurrency: payinCurrency || currencyFrom || 'USD',
-        payoutCurrency: payoutCurrency || currencyTo || 'USDCBASE',
-        redirectUrl:
-          req.body.redirectUrl || `https://test-provider.com/order/${orderId}`,
-      };
+//   //     // Get private key for signing
+//   //     const privateKey = process.env.CHANGELLY_API_PRIVATE_KEY;
+//   //     if (!privateKey) {
+//   //       return res.status(503).json({
+//   //         status: 'error',
+//   //         message:
+//   //           'CHANGELLY_API_PRIVATE_KEY not configured. Cannot generate signature.',
+//   //       });
+//   //     }
 
-      console.log('[Changelly Webhook Test] Simulating webhook:', {
-        orderId: webhookPayload.orderId,
-        status: webhookPayload.status,
-        externalOrderId: webhookPayload.externalOrderId,
-        timestamp: new Date().toISOString(),
-      });
+//   //     // Generate signature
+//   //     const signature = generateWebhookSignature(orderId, privateKey);
 
-      // Update order status in storage (same logic as real webhook)
-      const updatedOrder = updateOrderStatus(webhookPayload);
+//   //     // Get API key for the header
+//   //     const apiKey = process.env.CHANGELLY_API_PUBLIC_KEY;
 
-      console.log('[Changelly Webhook Test] Order status updated:', {
-        orderId: updatedOrder.orderId,
-        status: updatedOrder.status,
-        externalOrderId: updatedOrder.externalOrderId,
-      });
+//   //     res.json({
+//   //       status: 'success',
+//   //       orderId,
+//   //       signature,
+//   //       headers: {
+//   //         'x-callback-api-key': apiKey || 'CHANGELLY_API_PUBLIC_KEY',
+//   //         'x-callback-signature': signature,
+//   //       },
+//   //       curlExample: `curl -X POST http://localhost:${PORT}/api/v1/production/callback/changelly-fiat-api-callback \\
+//   // -H "Content-Type: application/json" \\
+//   // -H "x-callback-api-key: ${apiKey || 'YOUR_API_KEY'}" \\
+//   // -H "x-callback-signature: ${signature}" \\
+//   // -d '{
+//   //   "orderId": "${orderId}",
+//   //   "status": "complete",
+//   //   "externalOrderId": "test_${orderId}",
+//   //   "providerCode": "wert",
+//   //   "currencyFrom": "USD",
+//   //   "currencyTo": "ETH",
+//   //   "amountFrom": "100"
+//   // }'`,
+//   //     });
+//   //   } catch (error) {
+//   //     console.error('[Generate Signature] Error:', {
+//   //       error: error.message,
+//   //       stack: error.stack,
+//   //     });
 
-      res.status(200).json({
-        status: 'success',
-        message: 'Test webhook processed',
-        orderId: updatedOrder.orderId,
-        status: updatedOrder.status,
-        externalOrderId: updatedOrder.externalOrderId,
-      });
-    } catch (error) {
-      console.error('[Changelly Webhook Test] Error:', {
-        error: error.message,
-        stack: error.stack,
-        body: req.body,
-      });
+//   //     res.status(500).json({
+//   //       status: 'error',
+//   //       message: 'Failed to generate signature',
+//   //       error: error.message,
+//   //     });
+//   //   }
+//   // });
 
-      res.status(500).json({
-        status: 'error',
-        message: 'Internal server error processing test webhook',
-        error: error.message,
-      });
-    }
-  });
+//   console.log(
+//     `[Test Mode] Signature generator endpoint enabled: POST http://localhost:${PORT}/api/changelly/webhook/generate-signature`
+//   );
 
-  console.log(
-    `[Test Mode] Changelly webhook test endpoint enabled: POST http://localhost:${PORT}/api/changelly/webhook/test`
-  );
+//   // Test endpoint to verify signature generation and validation work together
+//   app.post('/api/changelly/webhook/test-signature', async (req, res) => {
+//     try {
+//       const { orderId } = req.body;
 
-  // Test endpoint to generate sample webhook signatures
-  app.post('/api/changelly/webhook/generate-signature', async (req, res) => {
-    try {
-      const { orderId } = req.body;
+//       if (!orderId) {
+//         return res.status(400).json({
+//           status: 'error',
+//           message: 'orderId is required',
+//         });
+//       }
 
-      if (!orderId) {
-        return res.status(400).json({
-          status: 'error',
-          message: 'orderId is required',
-        });
-      }
+//       // Get keys
+//       const privateKey = process.env.CHANGELLY_API_PRIVATE_KEY;
+//       const publicKey =
+//         process.env.CHANGELLY_CALLBACK_PUBLIC_KEY ||
+//         process.env.CHANGELLY_API_PUBLIC_KEY;
 
-      // Get private key for signing
-      const privateKey = process.env.CHANGELLY_API_PRIVATE_KEY;
-      if (!privateKey) {
-        return res.status(503).json({
-          status: 'error',
-          message:
-            'CHANGELLY_API_PRIVATE_KEY not configured. Cannot generate signature.',
-        });
-      }
+//       if (!privateKey) {
+//         return res.status(503).json({
+//           status: 'error',
+//           message: 'CHANGELLY_API_PRIVATE_KEY not configured',
+//         });
+//       }
 
-      // Generate signature
-      const signature = generateWebhookSignature(orderId, privateKey);
+//       // IMPORTANT: Always derive public key from private key to ensure they match
+//       // This is the most reliable way to ensure key pair matching
+//       // If your configured public key doesn't match, this will still work
+//       let publicKeyForVerification;
+//       let publicKeySource = 'derived from private key';
 
-      // Get API key for the header
-      const apiKey = process.env.CHANGELLY_API_PUBLIC_KEY;
+//       try {
+//         const publicKeyObject = extractPublicKeyFromPrivate(privateKey);
+//         publicKeyForVerification = publicKeyObject.export({
+//           type: 'pkcs1',
+//           format: 'pem',
+//         });
+//       } catch (error) {
+//         return res.status(503).json({
+//           status: 'error',
+//           message: 'Failed to derive public key from private key',
+//           error: error.message,
+//         });
+//       }
 
-      res.json({
-        status: 'success',
-        orderId,
-        signature,
-        headers: {
-          'x-callback-api-key': apiKey || 'CHANGELLY_API_PUBLIC_KEY',
-          'x-callback-signature': signature,
-        },
-        curlExample: `curl -X POST http://localhost:${PORT}/api/v1/production/callback/changelly-fiat-api-callback \\
-  -H "Content-Type: application/json" \\
-  -H "x-callback-api-key: ${apiKey || 'YOUR_API_KEY'}" \\
-  -H "x-callback-signature: ${signature}" \\
-  -d '{
-    "orderId": "${orderId}",
-    "status": "complete",
-    "externalOrderId": "test_${orderId}",
-    "providerCode": "wert",
-    "currencyFrom": "USD",
-    "currencyTo": "ETH",
-    "amountFrom": "100"
-  }'`,
-      });
-    } catch (error) {
-      console.error('[Generate Signature] Error:', {
-        error: error.message,
-        stack: error.stack,
-      });
+//       // Generate signature
+//       const signature = generateWebhookSignature(orderId, privateKey);
 
-      res.status(500).json({
-        status: 'error',
-        message: 'Failed to generate signature',
-        error: error.message,
-      });
-    }
-  });
+//       // Create test payload
+//       const testPayload = {
+//         orderId,
+//         status: 'complete',
+//         externalOrderId: `test_${orderId}`,
+//       };
 
-  console.log(
-    `[Test Mode] Signature generator endpoint enabled: POST http://localhost:${PORT}/api/changelly/webhook/generate-signature`
-  );
+//       // Verify signature
+//       const isValid = validateWebhookSignature(
+//         signature,
+//         testPayload,
+//         publicKeyForVerification
+//       );
 
-  // Test endpoint to verify signature generation and validation work together
-  app.post('/api/changelly/webhook/test-signature', async (req, res) => {
-    try {
-      const { orderId } = req.body;
+//       res.json({
+//         status: isValid ? 'success' : 'error',
+//         message: isValid
+//           ? 'Signature generation and validation work correctly!'
+//           : 'Signature validation failed - keys may not match',
+//         orderId,
+//         signature,
+//         signatureLength: signature.length,
+//         isValid,
+//         keys: {
+//           privateKeyConfigured: !!privateKey,
+//           publicKeyConfigured: !!publicKey,
+//           publicKeySource,
+//           note:
+//             publicKeySource === 'derived from private key'
+//               ? 'Using derived public key to ensure matching key pair. If validation fails, your configured public key may not match your private key.'
+//               : 'Using configured public key',
+//         },
+//         testPayload,
+//       });
+//     } catch (error) {
+//       console.error('[Test Signature] Error:', {
+//         error: error.message,
+//         stack: error.stack,
+//       });
 
-      if (!orderId) {
-        return res.status(400).json({
-          status: 'error',
-          message: 'orderId is required',
-        });
-      }
+//       res.status(500).json({
+//         status: 'error',
+//         message: 'Failed to test signature',
+//         error: error.message,
+//       });
+//     }
+//   });
 
-      // Get keys
-      const privateKey = process.env.CHANGELLY_API_PRIVATE_KEY;
-      const publicKey =
-        process.env.CHANGELLY_CALLBACK_PUBLIC_KEY ||
-        process.env.CHANGELLY_API_PUBLIC_KEY;
-
-      if (!privateKey) {
-        return res.status(503).json({
-          status: 'error',
-          message: 'CHANGELLY_API_PRIVATE_KEY not configured',
-        });
-      }
-
-      // IMPORTANT: Always derive public key from private key to ensure they match
-      // This is the most reliable way to ensure key pair matching
-      // If your configured public key doesn't match, this will still work
-      let publicKeyForVerification;
-      let publicKeySource = 'derived from private key';
-
-      try {
-        const publicKeyObject = extractPublicKeyFromPrivate(privateKey);
-        publicKeyForVerification = publicKeyObject.export({
-          type: 'pkcs1',
-          format: 'pem',
-        });
-      } catch (error) {
-        return res.status(503).json({
-          status: 'error',
-          message: 'Failed to derive public key from private key',
-          error: error.message,
-        });
-      }
-
-      // Generate signature
-      const signature = generateWebhookSignature(orderId, privateKey);
-
-      // Create test payload
-      const testPayload = {
-        orderId,
-        status: 'complete',
-        externalOrderId: `test_${orderId}`,
-      };
-
-      // Verify signature
-      const isValid = validateWebhookSignature(
-        signature,
-        testPayload,
-        publicKeyForVerification
-      );
-
-      res.json({
-        status: isValid ? 'success' : 'error',
-        message: isValid
-          ? 'Signature generation and validation work correctly!'
-          : 'Signature validation failed - keys may not match',
-        orderId,
-        signature,
-        signatureLength: signature.length,
-        isValid,
-        keys: {
-          privateKeyConfigured: !!privateKey,
-          publicKeyConfigured: !!publicKey,
-          publicKeySource,
-          note:
-            publicKeySource === 'derived from private key'
-              ? 'Using derived public key to ensure matching key pair. If validation fails, your configured public key may not match your private key.'
-              : 'Using configured public key',
-        },
-        testPayload,
-      });
-    } catch (error) {
-      console.error('[Test Signature] Error:', {
-        error: error.message,
-        stack: error.stack,
-      });
-
-      res.status(500).json({
-        status: 'error',
-        message: 'Failed to test signature',
-        error: error.message,
-      });
-    }
-  });
-
-  console.log(
-    `[Test Mode] Signature test endpoint enabled: POST http://localhost:${PORT}/api/changelly/webhook/test-signature`
-  );
-}
+//   console.log(
+//     `[Test Mode] Signature test endpoint enabled: POST http://localhost:${PORT}/api/changelly/webhook/test-signature`
+//   );
+// }
 
 // Get order status by order ID
+// Need to use web socket for real-time updates
 app.get('/api/changelly/orders/:orderId/status', async (req, res) => {
   try {
     const { orderId } = req.params;
@@ -2584,6 +2486,9 @@ app.listen(PORT, () => {
     );
     console.log(
       `Changelly currency: GET http://localhost:${PORT}/api/changelly/currencies/:ticker`
+    );
+    console.log(
+      `Changelly available countries: GET http://localhost:${PORT}/api/changelly/countries`
     );
     console.log(
       `Changelly on-ramp offers: GET http://localhost:${PORT}/api/changelly/onramp/offers`

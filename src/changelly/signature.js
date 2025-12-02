@@ -1,6 +1,6 @@
 /**
  * Changelly API Signature Generation
- * Based on https://fiat-api.changelly.com/docs/Integration-guide/Manual-of-sending-a-request
+ * https://fiat-api.changelly.com/docs/Integration-guide/Manual-of-sending-a-request
  */
 
 import * as crypto from 'crypto';

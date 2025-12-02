@@ -42,16 +42,14 @@ export class ChangellyClient {
       options.body = JSON.stringify(body);
     }
 
-    // Log request details in development (without sensitive data)
-    if (process.env.NODE_ENV !== 'production') {
-      console.log('[Changelly API] Making request:', {
-        method,
-        url: path,
-        hasSignature: !!options.headers['X-Api-Signature'],
-        hasApiKey: !!options.headers['X-Api-Key'],
-        signatureLength: options.headers['X-Api-Signature']?.length,
-      });
-    }
+    // Log request details
+    console.log('[Changelly API] Making request:', {
+      method,
+      url: path,
+      hasSignature: !!options.headers['X-Api-Signature'],
+      hasApiKey: !!options.headers['X-Api-Key'],
+      signatureLength: options.headers['X-Api-Signature']?.length,
+    });
 
     // Send request
     const response = await fetch(path, options);
@@ -60,84 +58,57 @@ export class ChangellyClient {
     const contentType = response.headers.get('content-type') || '';
     const isJson = contentType.includes('application/json');
 
-    // Handle errors
     if (!response.ok) {
       let errorData = {};
       let errorMessage = `HTTP ${response.status} ${response.statusText}`;
 
-      // Try to parse JSON error response
-      if (isJson) {
-        try {
-          errorData = await response.json();
-          errorMessage =
-            errorData.errorMessage ||
-            errorData.message ||
-            errorData.error ||
-            errorMessage;
+      // Try to parse error response (JSON or text)
+      try {
+        const responseText = await response.text();
 
-          // Include error details if available (for validation errors, etc.)
-          if (
-            errorData.errorDetails &&
-            Array.isArray(errorData.errorDetails) &&
-            errorData.errorDetails.length > 0
-          ) {
-            const details = errorData.errorDetails
-              .map((detail) => `${detail.cause}: ${detail.value}`)
-              .join('; ');
-            errorMessage += ` | Details: ${details}`;
-          }
-        } catch (parseError) {
-          // If JSON parsing fails, try to get text response
+        if (isJson) {
           try {
-            const textResponse = await response.text();
-            console.error(
-              '[Changelly API] Failed to parse error response as JSON:',
-              {
-                status: response.status,
-                contentType,
-                responsePreview: textResponse.substring(0, 200),
-              }
-            );
-            errorMessage += ` | Response: ${textResponse.substring(0, 100)}`;
-          } catch (textError) {
-            // If text parsing also fails, use status message
-            console.error('[Changelly API] Failed to read error response:', {
-              status: response.status,
-              contentType,
-            });
+            errorData = JSON.parse(responseText);
+            errorMessage =
+              errorData.errorMessage ||
+              errorData.message ||
+              errorData.error ||
+              errorMessage;
+
+            // Include error details if available
+            if (
+              errorData.errorDetails &&
+              Array.isArray(errorData.errorDetails) &&
+              errorData.errorDetails.length > 0
+            ) {
+              const details = errorData.errorDetails
+                .map((detail) => `${detail.cause}: ${detail.value}`)
+                .join('; ');
+              errorMessage += ` | Details: ${details}`;
+            }
+          } catch (parseError) {
+            // JSON parsing failed, use text response
+            errorMessage += ` | Response: ${responseText.substring(0, 100)}`;
           }
-        }
-      } else {
-        // Response is not JSON (likely HTML error page)
-        try {
-          const textResponse = await response.text();
+        } else {
+          // Non-JSON error response
           console.error('[Changelly API] Received non-JSON error response:', {
             status: response.status,
             contentType,
             url: path,
-            responsePreview: textResponse.substring(0, 500),
+            responsePreview: responseText.substring(0, 500),
           });
-
-          // Try to extract error message from HTML if possible
-          const titleMatch = textResponse.match(/<title>(.*?)<\/title>/i);
-          const h1Match = textResponse.match(/<h1[^>]*>(.*?)<\/h1>/i);
-          if (titleMatch) {
-            errorMessage += ` | ${titleMatch[1]}`;
-          } else if (h1Match) {
-            errorMessage += ` | ${h1Match[1]}`;
-          } else {
-            errorMessage += ` | Received HTML response instead of JSON`;
-          }
-        } catch (textError) {
-          errorMessage += ` | Failed to read response body`;
+          errorMessage += ` | Response: ${responseText.substring(0, 100)}`;
         }
+      } catch (readError) {
+        console.error('[Changelly API] Failed to read error response:', {
+          status: response.status,
+          contentType,
+        });
       }
-
       const error = new Error(
         `Changelly API Error (${response.status}): ${errorMessage}`
       );
-
-      // Attach error data for better error handling upstream
       error.statusCode = response.status;
       error.errorType = errorData.errorType;
       error.errorDetails = errorData.errorDetails;
@@ -147,15 +118,8 @@ export class ChangellyClient {
       throw error;
     }
 
-    // Parse successful JSON response
+    // Parse successful response
     if (!isJson) {
-      const textResponse = await response.text();
-      console.warn('[Changelly API] Received non-JSON response:', {
-        status: response.status,
-        contentType,
-        url: path,
-        responsePreview: textResponse.substring(0, 200),
-      });
       throw new Error(
         `Changelly API returned non-JSON response (${contentType}). Expected application/json.`
       );
@@ -164,11 +128,6 @@ export class ChangellyClient {
     try {
       return await response.json();
     } catch (parseError) {
-      console.error('[Changelly API] Failed to parse JSON response:', {
-        url: path,
-        contentType,
-        error: parseError.message,
-      });
       throw new Error(
         `Failed to parse Changelly API response as JSON: ${parseError.message}`
       );
@@ -220,16 +179,43 @@ export class ChangellyClient {
   }
 
   /**
+   * Get list of available countries where crypto purchases/sales are supported
+   *
+   * @param {Object} params - Query parameters to filter countries
+   * @param {string} [params.providerCode] - The provider code (e.g., 'moonpay', 'wert')
+   * @param {string} [params.supportedFlow] - Supported flow: 'buy' | 'sell'
+   * @returns {Promise<Array>} Array of country objects with code, name, states (for US), and providers
+   */
+  async getAvailableCountries(params = {}) {
+    // Build query string
+    const queryParams = new URLSearchParams();
+    if (params?.providerCode) {
+      queryParams.append('providerCode', params.providerCode);
+    }
+    if (params?.supportedFlow) {
+      queryParams.append('supportedFlow', params.supportedFlow.toString());
+    }
+
+    const queryString = queryParams.toString();
+    const endpoint = `/v1/available-countries${
+      queryString ? `?${queryString}` : ''
+    }`;
+
+    const response = await this.makeRequest(endpoint, 'GET');
+    return response;
+  }
+
+  /**
    * Get on-ramp offers (buying crypto with fiat)
-   * On-ramp: Fiat currency -> Cryptocurrency (e.g., EUR -> ETH)
+   * On-ramp: Fiat currency -> Cryptocurrency (e.g., EUR -> USDC)
    *
    * @param {Object} params - Query parameters for getting offers
    * @param {string} params.currencyFrom - Ticker of the pay-in fiat currency (e.g., 'EUR', 'USD')
-   * @param {string} params.currencyTo - Ticker of the payout cryptocurrency (e.g., 'ETH', 'BTC')
+   * @param {string} params.currencyTo - Ticker of the payout cryptocurrency (e.g., 'USDC', 'USDT')
    * @param {string} params.amountFrom - Amount of fiat currency the user is going to pay (e.g., '150')
    * @param {string} params.country - Country ISO 3166-1 Alpha-2 code (e.g., 'FR', 'US')
    * @param {string} [params.providerCode] - The On-Ramp provider code
-   * @param {string} [params.externalUserID] - User ID provided by you
+   * @param {string} [params.externalUserID] - User ID provided by the user. Or fetch from the database
    * @param {string} [params.state] - State ISO 3166-2 code (required if country is US)
    * @param {string} [params.ip] - User's IP address
    * @returns {Promise<Array>} Array of offer objects
@@ -310,24 +296,6 @@ export class ChangellyClient {
   }
 
   /**
-   * @deprecated Use getOnRampOffers() or getOffRampOffers() instead
-   * Legacy method kept for backward compatibility
-   */
-  async getOffers(params) {
-    // Try on-ramp first (most common use case)
-    // If it fails with ISO4217 error, it's likely off-ramp
-    try {
-      return await this.getOnRampOffers(params);
-    } catch (error) {
-      // If error mentions ISO4217, try off-ramp instead
-      if (error.message && error.message.includes('ISO4217')) {
-        return await this.getOffRampOffers(params);
-      }
-      throw error;
-    }
-  }
-
-  /**
    * Get orders by a partner key
    * List of orders for a specific partner key with optional filters
    *
@@ -335,8 +303,8 @@ export class ChangellyClient {
    * @param {string} [params.startDate] - Start date for filtering orders in ISO format in UTC time zone
    * @param {string} [params.endDate] - End date for filtering orders in ISO format in UTC time zone
    * @param {string[]} [params.orderId] - Array of order IDs that have been received in response POST /orders or /sell/orders
-   * @param {string[]} [params.externalUserId] - Array of external user IDs that you have sent in request POST /orders or /sell/orders
-   * @param {string[]} [params.externalOrderId] - Array of external order IDs that you have sent in request POST /orders or /sell/orders
+   * @param {string[]} [params.externalUserId] - Array of external user IDs that needs to be sent in request POST /orders or /sell/orders
+   * @param {string[]} [params.externalOrderId] - Array of external order IDs that needs to be sent in request POST /orders or /sell/orders
    * @param {string[]} [params.status] - Array of order statuses. Enum: created/pending/hold/refunded/expired/failed/complete
    * @param {number} [params.offset] - Skip items to start. Minimum: 0
    * @param {number} [params.limit] - Set the maximum number of items. The limit is from 1 to 100
