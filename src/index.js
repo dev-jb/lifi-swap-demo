@@ -45,6 +45,22 @@ if (
 }
 
 // NOTE: *****************************
+// Global configuration from environment variables.
+// ToDo: Need to store this in a proper database.
+// *****************************
+
+// Global configuration from environment variables.
+const FROM_TOKEN = process.env.FROM_TOKEN;
+const TO_TOKEN = process.env.TO_TOKEN;
+const FROM_CHAIN_ID = process.env.FROM_CHAIN_ID
+  ? parseInt(process.env.FROM_CHAIN_ID, 10)
+  : undefined;
+const TO_CHAIN_ID = process.env.TO_CHAIN_ID
+  ? parseInt(process.env.TO_CHAIN_ID, 10)
+  : undefined;
+const TO_ADDRESS = process.env.TO_ADDRESS;
+
+// NOTE: *****************************
 // In-memory storage for Changelly orders (webhook updates)
 // replace this with a proper database
 // *****************************
@@ -166,14 +182,16 @@ app.post('/api/swap/route', async (req, res) => {
 
   try {
     const {
-      fromToken,
-      toToken,
       amountWei,
-      chainId,
       fromAddress,
       slippage: userSlippage, // Optional: user-provided slippage (0.01 = 1%)
       maxPriceImpact: userMaxPriceImpact, // Optional: user-provided max price impact (0.05 = 5%)
     } = req.body;
+
+    // Use values from environment variables
+    const fromToken = FROM_TOKEN;
+    const toToken = TO_TOKEN;
+    const chainId = FROM_CHAIN_ID;
 
     // Validate required fields
     if (!fromToken || !toToken || !amountWei || !chainId || !fromAddress) {
@@ -538,48 +556,32 @@ app.post('/api/bridge/route', async (req, res) => {
 
   try {
     const {
-      fromToken,
-      toToken,
       amountWei,
-      fromChainId,
-      fromAddress,
-      toChainId,
-      toAddress,
+      walletAddress,
       slippage: userSlippage, // Optional: user-provided slippage (0.01 = 1%)
       maxPriceImpact: userMaxPriceImpact, // Optional: user-provided max price impact (0.05 = 5%)
     } = req.body;
 
+    // Use values from environment variables
+    const fromToken = FROM_TOKEN;
+    const toToken = TO_TOKEN;
+    const fromChainId = FROM_CHAIN_ID;
+    const toChainId = TO_CHAIN_ID;
+
     const sourceChainId = fromChainId;
 
     // Validate required fields
-    if (
-      !fromToken ||
-      !toToken ||
-      !amountWei ||
-      !sourceChainId ||
-      !fromAddress
-    ) {
+    if (!amountWei || !walletAddress) {
       const errorResponse = {
         error: 'Missing required fields',
-        required: [
-          'fromToken',
-          'toToken',
-          'amountWei',
-          'fromChainId',
-          'fromAddress',
-        ],
+        required: ['amountWei', 'walletAddress'],
       };
       console.warn('[API Validation Error] Missing required fields:', {
         statusCode: 400,
         error: errorResponse.error,
         received: {
-          fromToken: !!fromToken,
-          toToken: !!toToken,
           amountWei: !!amountWei,
-          chainId: !!chainId,
-          fromChainId: !!fromChainId,
-          sourceChainId: !!sourceChainId,
-          fromAddress: !!fromAddress,
+          walletAddress: !!walletAddress,
         },
         body: req.body,
       });
@@ -589,7 +591,6 @@ app.post('/api/bridge/route', async (req, res) => {
     // For bridge, destination chain is required (default to HyperEVM if not provided)
     // Need to fetch the destination chain id and address from the database
     const destinationChainId = toChainId || 999; // HyperEVM
-    const destinationAddress = toAddress || fromAddress;
 
     // Validate addresses
     if (
@@ -601,15 +602,9 @@ app.post('/api/bridge/route', async (req, res) => {
       });
     }
 
-    if (!/^0x[a-fA-F0-9]{40}$/.test(fromAddress)) {
+    if (walletAddress && !/^0x[a-fA-F0-9]{40}$/.test(walletAddress)) {
       return res.status(400).json({
-        error: 'Invalid wallet address format',
-      });
-    }
-
-    if (destinationAddress && !/^0x[a-fA-F0-9]{40}$/.test(destinationAddress)) {
-      return res.status(400).json({
-        error: 'Invalid destination wallet address format',
+        error: 'Invalid user wallet address format',
       });
     }
 
@@ -626,25 +621,6 @@ app.post('/api/bridge/route', async (req, res) => {
     if (amount <= 0n) {
       return res.status(400).json({
         error: 'Amount must be greater than 0',
-      });
-    }
-
-    // Optional: Token allowlist (configure in .env)
-    const allowedFromTokens = process.env.ALLOWED_FROM_TOKENS?.split(',') || [];
-    const allowedToTokens = process.env.ALLOWED_TO_TOKENS?.split(',') || [];
-
-    if (
-      allowedFromTokens.length > 0 &&
-      !allowedFromTokens.includes(fromToken)
-    ) {
-      return res.status(403).json({
-        error: 'From token not in allowlist',
-      });
-    }
-
-    if (allowedToTokens.length > 0 && !allowedToTokens.includes(toToken)) {
-      return res.status(403).json({
-        error: 'To token not in allowlist',
       });
     }
 
@@ -685,12 +661,13 @@ app.post('/api/bridge/route', async (req, res) => {
       toChainId: destinationChainId,
       fromTokenAddress: fromToken,
       toTokenAddress: toToken,
-      fromAddress: fromAddress,
-      toAddress: destinationAddress,
+      fromAddress: walletAddress,
+      toAddress: walletAddress,
       fromAmount: amountWei,
       options: {
         slippage: initialSlippage,
         maxPriceImpact,
+        allowSwitchChain: false,
       },
     };
 
@@ -707,7 +684,7 @@ app.post('/api/bridge/route', async (req, res) => {
           toToken,
           amountWei,
           fromChainId: sourceChainId,
-          fromAddress,
+          walletAddress,
           toChainId: destinationChainId,
         },
         routesRequest,
