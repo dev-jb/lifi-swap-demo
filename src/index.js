@@ -3,11 +3,11 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import { getRoutes, getStepTransaction, config as lifiConfig } from '@lifi/sdk';
 import { ChangellyClient } from './changelly/changelly-client.js';
-// import {
-//   validateWebhookSignature,
-//   extractPublicKeyFromPrivate,
-//   generateWebhookSignature,
-// } from './changelly/signature.js';
+import {
+  validateWebhookSignature,
+  extractPublicKeyFromPrivate,
+  // generateWebhookSignature, // Not needed for webhook verification
+} from './changelly/signature.js';
 
 dotenv.config();
 
@@ -2000,11 +2000,6 @@ app.post(
       }
 
       // Step 2: Verify signature
-      // *********************************************************************************
-      // TESTING: Signature verification disabled for manual testing
-      // *********************************************************************************
-      // TODO: Re-enable signature verification
-      /*
       let publicKey =
         process.env.CHANGELLY_CALLBACK_PUBLIC_KEY ||
         process.env.CHANGELLY_API_PUBLIC_KEY;
@@ -2032,13 +2027,10 @@ app.post(
       }
 
       if (!publicKey) {
-        console.error(
-          '[Changelly Webhook] Public key not found.'
-        );
+        console.error('[Changelly Webhook] Public key not found.');
         return res.status(503).json({
           status: 'error',
-          message:
-            'Webhook public key not configured.',
+          message: 'Webhook public key not configured.',
         });
       }
 
@@ -2057,7 +2049,6 @@ app.post(
       const signaturePayload = JSON.stringify({ orderId: payload.orderId });
 
       // Debug: Log signature details in development
-
       console.log('[Changelly Webhook] Signature verification:', {
         orderId: payload.orderId,
         signaturePayload,
@@ -2068,7 +2059,6 @@ app.post(
           ? 'API_PUBLIC_KEY'
           : 'derived from PRIVATE_KEY',
       });
-
 
       const isValidSignature = validateWebhookSignature(
         signature,
@@ -2088,22 +2078,8 @@ app.post(
           message: 'Invalid signature',
         });
       }
-      */
 
-      // *********************************************************************************
-      // FOR TESTING ONLY: Only validate that orderId exists (signature check disabled)
-      // *********************************************************************************
-      if (!payload || !payload.orderId) {
-        console.warn('[Changelly Webhook] Invalid payload - missing orderId');
-        return res.status(400).json({
-          status: 'error',
-          message: 'Invalid payload - orderId is required',
-        });
-      }
-
-      console.log(
-        '[Changelly Webhook] Signature verification SKIPPED (testing mode)'
-      );
+      console.log('[Changelly Webhook] Signature verification PASSED');
 
       // Store/update order status
       const updatedOrder = updateOrderStatus(payload);
@@ -2128,6 +2104,98 @@ app.post(
           'x-callback-signature': req.headers['x-callback-signature']
             ? 'present'
             : 'missing',
+        },
+      });
+
+      // Return error response
+      res.status(500).json({
+        status: 'error',
+        message: 'Internal server error processing webhook',
+      });
+    }
+  }
+);
+
+// Changelly webhook endpoint for testing (without signature verification)
+// Based on https://fiat-api.changelly.com/docs/Webhooks-guide/Callbacks-receiving
+app.post(
+  '/api/v1/test/callback/changelly-fiat-api-callback',
+  async (req, res) => {
+    try {
+      const apiKey = req.headers['x-callback-api-key'];
+      const payload = req.body;
+
+      // Log incoming webhook (for debugging)
+      console.log('[Changelly Webhook Test] Received webhook:', {
+        hasApiKey: !!apiKey,
+        orderId: payload?.orderId,
+        status: payload?.status,
+        externalOrderId: payload?.externalOrderId,
+        timestamp: new Date().toISOString(),
+      });
+
+      // Step 1: Verify API key first
+      const expectedApiKey = process.env.CHANGELLY_API_PUBLIC_KEY;
+      if (!expectedApiKey) {
+        console.error(
+          '[Changelly Webhook Test] CHANGELLY_API_PUBLIC_KEY not configured'
+        );
+        return res.status(503).json({
+          status: 'error',
+          message: 'Webhook API key not configured',
+        });
+      }
+
+      if (apiKey !== expectedApiKey) {
+        console.warn('[Changelly Webhook Test] Invalid API key:', {
+          received: apiKey,
+          expected: expectedApiKey,
+          ip: req.ip,
+        });
+        return res.status(400).json({
+          status: 'error',
+          message: 'Invalid API key',
+        });
+      }
+
+      // Step 2: Validate payload has orderId (signature verification skipped for testing)
+      if (!payload || !payload.orderId) {
+        console.warn(
+          '[Changelly Webhook Test] Invalid payload - missing orderId'
+        );
+        return res.status(400).json({
+          status: 'error',
+          message: 'Invalid payload - orderId is required',
+        });
+      }
+
+      console.log(
+        '[Changelly Webhook Test] Signature verification SKIPPED (test endpoint)'
+      );
+
+      // Store/update order status
+      const updatedOrder = updateOrderStatus(payload);
+
+      console.log(
+        '[Changelly Webhook Test] Order status updated successfully:',
+        {
+          orderId: updatedOrder.orderId,
+          status: updatedOrder.status,
+          externalOrderId: updatedOrder.externalOrderId,
+        }
+      );
+
+      // Return success response
+      res.status(200).json({
+        status: 'success',
+      });
+    } catch (error) {
+      console.error('[Changelly Webhook Test] Error processing webhook:', {
+        error: error.message,
+        stack: error.stack,
+        body: req.body,
+        headers: {
+          'x-callback-api-key': req.headers['x-callback-api-key'],
         },
       });
 
@@ -2490,6 +2558,9 @@ app.listen(PORT, () => {
     );
     console.log(
       `Changelly webhook: POST http://localhost:${PORT}/api/v1/production/callback/changelly-fiat-api-callback`
+    );
+    console.log(
+      `Changelly webhook (test, no signature): POST http://localhost:${PORT}/api/v1/test/callback/changelly-fiat-api-callback`
     );
     console.log(
       `Changelly order status: GET http://localhost:${PORT}/api/changelly/orders/:orderId/status`
