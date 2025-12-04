@@ -50,15 +50,27 @@ if (
 // *****************************
 
 // Global configuration from environment variables.
-const FROM_TOKEN = process.env.FROM_TOKEN;
-const TO_TOKEN = process.env.TO_TOKEN;
-const FROM_CHAIN_ID = process.env.FROM_CHAIN_ID
-  ? parseInt(process.env.FROM_CHAIN_ID, 10)
+// Onramp configuration (for bridging tokens in)
+const ONRAMP_FROM_TOKEN = process.env.ONRAMP_FROM_TOKEN;
+const ONRAMP_TO_TOKEN = process.env.ONRAMP_TO_TOKEN;
+const ONRAMP_FROM_CHAIN_ID = process.env.ONRAMP_FROM_CHAIN_ID
+  ? parseInt(process.env.ONRAMP_FROM_CHAIN_ID, 10)
   : undefined;
-const TO_CHAIN_ID = process.env.TO_CHAIN_ID
-  ? parseInt(process.env.TO_CHAIN_ID, 10)
+const ONRAMP_TO_CHAIN_ID = process.env.ONRAMP_TO_CHAIN_ID
+  ? parseInt(process.env.ONRAMP_TO_CHAIN_ID, 10)
   : undefined;
-const TO_ADDRESS = process.env.TO_ADDRESS;
+const ONRAMP_TO_ADDRESS = process.env.ONRAMP_TO_ADDRESS;
+
+// Offramp configuration (for bridging tokens out)
+const OFFRAMP_FROM_TOKEN = process.env.OFFRAMP_FROM_TOKEN;
+const OFFRAMP_TO_TOKEN = process.env.OFFRAMP_TO_TOKEN;
+const OFFRAMP_FROM_CHAIN_ID = process.env.OFFRAMP_FROM_CHAIN_ID
+  ? parseInt(process.env.OFFRAMP_FROM_CHAIN_ID, 10)
+  : undefined;
+const OFFRAMP_TO_CHAIN_ID = process.env.OFFRAMP_TO_CHAIN_ID
+  ? parseInt(process.env.OFFRAMP_TO_CHAIN_ID, 10)
+  : undefined;
+const OFFRAMP_TO_ADDRESS = process.env.OFFRAMP_TO_ADDRESS;
 
 // NOTE: *****************************
 // In-memory storage for Changelly orders (webhook updates)
@@ -164,6 +176,412 @@ app.get('/health', (req, res) => {
   res.json({ status: 'ok', message: 'Swap backend is running' });
 });
 
+// Core bridge route handler function
+// Uses Intent-Based architecture with Solvers/Relayers (similar to Across):
+// - All transactions have value="0" to prevent native token transfers
+// - Solvers/Relayers handle execution without requiring native tokens from users
+// - Privy paymaster will sponsor gas fees
+// - Users don't need native tokens to execute bridge transactions
+// - Supports any Intent-based bridge
+async function handleBridgeRoute(req, res, config) {
+  const { fromToken, toToken, fromChainId, toChainId, toAddress, type } =
+    config;
+
+  try {
+    const {
+      amountWei,
+      walletAddress,
+      slippage: userSlippage, // Optional: user-provided slippage (0.01 = 1%)
+      maxPriceImpact: userMaxPriceImpact, // Optional: user-provided max price impact (0.05 = 5%)
+    } = req.body;
+
+    const sourceChainId = fromChainId;
+
+    // Validate required fields
+    if (!amountWei || !walletAddress) {
+      const errorResponse = {
+        error: 'Missing required fields',
+        required: ['amountWei', 'walletAddress'],
+      };
+      console.warn(
+        `[API Validation Error] Missing required fields (${type}):`,
+        {
+          statusCode: 400,
+          error: errorResponse.error,
+          received: {
+            amountWei: !!amountWei,
+            walletAddress: !!walletAddress,
+          },
+          body: req.body,
+        }
+      );
+      return res.status(400).json(errorResponse);
+    }
+
+    // For bridge, destination chain is required (default to HyperEVM if not provided)
+    const destinationChainId = toChainId || 999; // HyperEVM
+
+    // Use toAddress from config if available, otherwise use walletAddress
+    const destinationAddress = toAddress || walletAddress;
+
+    // Validate addresses
+    if (
+      !/^0x[a-fA-F0-9]{40}$/.test(fromToken) ||
+      !/^0x[a-fA-F0-9]{40}$/.test(toToken)
+    ) {
+      return res.status(400).json({
+        error: 'Invalid token address format',
+      });
+    }
+
+    if (walletAddress && !/^0x[a-fA-F0-9]{40}$/.test(walletAddress)) {
+      return res.status(400).json({
+        error: 'Invalid user wallet address format',
+      });
+    }
+
+    // Ensure this is actually a bridge (different chains)
+    if (sourceChainId === destinationChainId) {
+      return res.status(400).json({
+        error:
+          'Use /api/swap/route for same-chain swaps. Bridge requires different source and destination chains.',
+      });
+    }
+
+    // Validate amount
+    const amount = BigInt(amountWei);
+    if (amount <= 0n) {
+      return res.status(400).json({
+        error: 'Amount must be greater than 0',
+      });
+    }
+
+    console.log(
+      `[Bridge Request ${type}] ${fromToken} → ${toToken}, Amount: ${amountWei} wei, From Chain: ${sourceChainId}, To Chain: ${destinationChainId}`
+    );
+
+    // Get routes from LI.FI
+    // Slippage: User-provided > Auto-calculated > Environment variable > Default (1%)
+    // Max Price Impact: User-provided > Environment variable > Default (5%)
+    const maxPriceImpact =
+      userMaxPriceImpact !== undefined
+        ? parseFloat(userMaxPriceImpact)
+        : parseFloat(process.env.MAX_PRICE_IMPACT || '0.05'); // 5% default
+
+    // Validate max price impact (0% to 100%)
+    if (maxPriceImpact < 0 || maxPriceImpact > 1) {
+      return res.status(400).json({
+        error: 'Max price impact must be between 0 and 1 (0% to 100%)',
+      });
+    }
+
+    // Initial slippage: use user-provided, or conservative default for initial route fetch
+    let initialSlippage =
+      userSlippage !== undefined
+        ? parseFloat(userSlippage)
+        : parseFloat(process.env.SLIPPAGE_TOLERANCE || '0.01'); // 1% default
+
+    // Validate initial slippage (0% to 50%)
+    if (initialSlippage < 0 || initialSlippage > 0.5) {
+      return res.status(400).json({
+        error: 'Slippage must be between 0 and 0.5 (0% to 50%)',
+      });
+    }
+
+    const routesRequest = {
+      fromChainId: sourceChainId,
+      toChainId: destinationChainId,
+      fromTokenAddress: fromToken,
+      toTokenAddress: toToken,
+      fromAddress: walletAddress,
+      toAddress: destinationAddress,
+      fromAmount: amountWei,
+      options: {
+        slippage: initialSlippage,
+        maxPriceImpact,
+        allowSwitchChain: false,
+      },
+    };
+
+    let routesResponse;
+    try {
+      routesResponse = await getRoutes(routesRequest);
+    } catch (error) {
+      console.error(`[LI.FI Error] Failed to fetch bridge routes (${type}):`, {
+        error: error.message,
+        name: error.name,
+        stack: error.stack,
+        request: {
+          fromToken,
+          toToken,
+          amountWei,
+          fromChainId: sourceChainId,
+          walletAddress,
+          toChainId: destinationChainId,
+        },
+        routesRequest,
+      });
+      return res.status(500).json({
+        error: 'Failed to fetch bridge routes from LI.FI',
+        message: error.message,
+      });
+    }
+
+    if (!routesResponse.routes || routesResponse.routes.length === 0) {
+      const errorResponse = {
+        error: 'No bridge routes found',
+        message: 'LI.FI could not find a valid route for this bridge',
+      };
+      console.warn(`[API Response] No bridge routes found (${type}):`, {
+        statusCode: 404,
+        request: {
+          fromToken,
+          toToken,
+          amountWei,
+          fromChainId: sourceChainId,
+          toChainId: destinationChainId,
+        },
+        error: errorResponse.error,
+      });
+      return res.status(404).json(errorResponse);
+    }
+
+    // Select best route (first route is typically best)
+    // Using Intent-based architecture: Solvers/Relayers handle execution
+    // No restriction to specific bridges - any Intent-based route works
+    let bestRoute = routesResponse.routes[0];
+
+    console.log(
+      `[Bridge Route ${type}] Found ${
+        routesResponse.routes.length
+      } route(s), selected best route with tool: ${
+        bestRoute.steps
+          ?.map((s) => s.tool)
+          .filter(Boolean)
+          .join(', ') || 'unknown'
+      }`
+    );
+
+    // Calculate auto slippage if user didn't provide one
+    let finalSlippage = initialSlippage;
+    if (userSlippage === undefined) {
+      const autoSlippage = calculateAutoSlippage(bestRoute);
+
+      // If auto slippage differs significantly from initial (>20% difference), re-fetch routes
+      const slippageDiff = Math.abs(autoSlippage - initialSlippage);
+      const significantDiff = slippageDiff > initialSlippage * 0.2; // 20% threshold
+
+      if (significantDiff && autoSlippage > initialSlippage) {
+        console.log(
+          `[Auto Slippage ${type}] Re-fetching bridge routes with optimized slippage:`,
+          {
+            initialSlippage: `${(initialSlippage * 100).toFixed(2)}%`,
+            autoSlippage: `${(autoSlippage * 100).toFixed(2)}%`,
+            difference: `${(slippageDiff * 100).toFixed(2)}%`,
+          }
+        );
+
+        // Re-fetch routes with auto-calculated slippage
+        routesRequest.options.slippage = autoSlippage;
+        try {
+          const optimizedRoutesResponse = await getRoutes(routesRequest);
+          if (
+            optimizedRoutesResponse.routes &&
+            optimizedRoutesResponse.routes.length > 0
+          ) {
+            // Select best route from optimized results
+            bestRoute = optimizedRoutesResponse.routes[0];
+            routesResponse = optimizedRoutesResponse;
+            finalSlippage = autoSlippage;
+            console.log(
+              `[Auto Slippage ${type}] Successfully re-fetched bridge routes with optimized slippage`
+            );
+          }
+        } catch (refetchError) {
+          console.warn(
+            `[Auto Slippage ${type}] Failed to re-fetch bridge routes with optimized slippage, using initial route:`,
+            {
+              error: refetchError.message,
+            }
+          );
+          // Continue with initial route
+        }
+      } else {
+        finalSlippage = autoSlippage;
+      }
+    }
+    const steps = bestRoute.steps || [];
+
+    // Extract transactions from route steps with step information
+    // According to LI.FI docs, steps must be executed sequentially
+    const stepsWithTransactions = [];
+
+    for (let stepIndex = 0; stepIndex < steps.length; stepIndex++) {
+      const step = steps[stepIndex];
+      const stepTransactions = [];
+
+      try {
+        // Get transaction request for this step
+        const stepWithTransaction = await getStepTransaction(step);
+
+        // Check if step has transactionRequest
+        if (stepWithTransaction.transactionRequest) {
+          const tx = stepWithTransaction.transactionRequest;
+          // Fee Abstraction: Remove native transfers (value) to enable Privy paymaster
+          // The paymaster will handle gas fees, so we set value to "0"
+          stepTransactions.push({
+            to: tx.to,
+            data: tx.data || '0x',
+            value: '0', // Always set to "0" for fee abstraction/paymaster support
+            chainId: step.action.fromChainId, // Include chain ID for each transaction
+          });
+        } else if (step.includedSteps && step.includedSteps.length > 0) {
+          // Handle steps with includedSteps (LI.FI wraps multiple steps)
+          for (const includedStep of step.includedSteps) {
+            try {
+              const includedStepWithTx = await getStepTransaction(includedStep);
+              if (includedStepWithTx.transactionRequest) {
+                const tx = includedStepWithTx.transactionRequest;
+                // Fee Abstraction: Remove native transfers (value) to enable Privy paymaster
+                stepTransactions.push({
+                  to: tx.to,
+                  data: tx.data || '0x',
+                  value: '0', // Always set to "0" for fee abstraction/paymaster support
+                  chainId: includedStep.action.fromChainId,
+                });
+              }
+            } catch (includedError) {
+              console.warn(
+                '[Step Transaction] Failed to get transaction for included step:',
+                {
+                  stepId: includedStep.id,
+                  error: includedError.message,
+                }
+              );
+            }
+          }
+        }
+
+        // Add step information with its transactions
+        if (stepTransactions.length > 0) {
+          stepsWithTransactions.push({
+            stepIndex: stepIndex + 1, // 1-based index for frontend
+            stepId: step.id,
+            type: step.type, // e.g., 'swap', 'bridge', 'cross'
+            tool: step.tool, // Bridge/DEX name
+            fromChainId: step.action?.fromChainId,
+            toChainId: step.action?.toChainId,
+            fromToken: step.action?.fromToken?.address,
+            toToken: step.action?.toToken?.address,
+            estimatedDuration: step.estimatedDuration,
+            transactions: stepTransactions,
+          });
+        }
+      } catch (stepError) {
+        console.error('[Step Transaction] Failed to get transaction:', {
+          stepId: step.id,
+          stepIndex: stepIndex + 1,
+          error: stepError.message,
+          stepType: step.type,
+        });
+      }
+    }
+
+    // Flatten all transactions for backward compatibility
+    const transactions = stepsWithTransactions.flatMap(
+      (step) => step.transactions
+    );
+
+    if (transactions.length === 0) {
+      console.error(
+        `[Bridge Route Error ${type}] No executable transactions found:`,
+        {
+          routeId: bestRoute.id,
+          stepsCount: steps.length,
+          stepDetails: steps.map((s) => ({
+            id: s.id,
+            type: s.type,
+            tool: s.tool,
+            hasIncludedSteps: !!s.includedSteps,
+            includedStepsCount: s.includedSteps?.length || 0,
+          })),
+        }
+      );
+      return res.status(500).json({
+        error: 'No executable transactions in bridge route',
+        message:
+          'LI.FI bridge route does not contain valid transaction data. This may happen if the bridge requires additional steps or the route cannot be executed.',
+      });
+    }
+
+    // Calculate quote info
+    const quote = {
+      fromAmount: bestRoute.fromAmount,
+      toAmount: bestRoute.toAmount,
+      toAmountMin: bestRoute.toAmountMin,
+      gasCosts: bestRoute.gasCosts,
+      estimatedDuration: bestRoute.steps.reduce(
+        (sum, step) => sum + (step.estimatedDuration || 0),
+        0
+      ),
+    };
+
+    console.log(
+      `[Bridge Route ${type}] Found route with ${stepsWithTransactions.length} step(s) and ${transactions.length} transaction(s), Quote: ${quote.toAmount} expected output, From Chain: ${sourceChainId}, To Chain: ${destinationChainId}`
+    );
+    console.log(
+      `[Intent-Based Architecture ${type}] Bridge route configured with Solvers/Relayers: all transactions have value="0" to enable fee abstraction and Privy paymaster gas sponsorship`
+    );
+
+    const response = {
+      transactions, // Flattened for backward compatibility
+      steps: stepsWithTransactions, // Step-by-step execution info (execute sequentially)
+      quote,
+      routeId: bestRoute.id,
+      slippage: finalSlippage,
+      autoSlippage: userSlippage === undefined,
+      isBridge: true,
+      fromChainId: sourceChainId,
+      toChainId: destinationChainId,
+      feeAbstraction: true, // Indicate that fee abstraction is enabled
+      paymasterCompatible: true, // Indicate that transactions are paymaster-compatible
+      bridgeType: type, // 'onramp' or 'offramp'
+    };
+
+    // Log successful response
+    console.log(`[API Response] Bridge route response (${type}):`, {
+      statusCode: 200,
+      routeId: bestRoute.id,
+      transactionsCount: transactions.length,
+      quote: {
+        fromAmount: quote.fromAmount,
+        toAmount: quote.toAmount,
+        toAmountMin: quote.toAmountMin,
+      },
+      timestamp: new Date().toISOString(),
+    });
+
+    // Return transactions for frontend to execute
+    res.json(response);
+  } catch (error) {
+    console.error(`[Bridge Route Error ${type}] Unexpected error:`, {
+      error: error.message,
+      name: error.name,
+      stack: error.stack,
+      request: {
+        body: req.body,
+        method: req.method,
+        path: req.path,
+        ip: req.ip,
+      },
+    });
+    res.status(500).json({
+      error: 'Internal server error',
+      message: error.message,
+    });
+  }
+}
+
 // Swap route endpoint
 app.post('/api/swap/route', async (req, res) => {
   // Log incoming request
@@ -188,10 +606,10 @@ app.post('/api/swap/route', async (req, res) => {
       maxPriceImpact: userMaxPriceImpact, // Optional: user-provided max price impact (0.05 = 5%)
     } = req.body;
 
-    // Use values from environment variables
-    const fromToken = FROM_TOKEN;
-    const toToken = TO_TOKEN;
-    const chainId = FROM_CHAIN_ID;
+    // Use values from environment variables (Offramp configuration)
+    const fromToken = OFFRAMP_FROM_TOKEN;
+    const toToken = OFFRAMP_TO_TOKEN;
+    const chainId = OFFRAMP_FROM_CHAIN_ID;
 
     // Validate required fields
     if (!fromToken || !toToken || !amountWei || !chainId || !fromAddress) {
@@ -555,378 +973,40 @@ app.post('/api/bridge/route', async (req, res) => {
   });
 
   try {
-    const {
-      amountWei,
-      walletAddress,
-      slippage: userSlippage, // Optional: user-provided slippage (0.01 = 1%)
-      maxPriceImpact: userMaxPriceImpact, // Optional: user-provided max price impact (0.05 = 5%)
-    } = req.body;
+    const { type } = req.body;
 
-    // Use values from environment variables
-    const fromToken = FROM_TOKEN;
-    const toToken = TO_TOKEN;
-    const fromChainId = FROM_CHAIN_ID;
-    const toChainId = TO_CHAIN_ID;
+    // Validate type parameter
+    if (!type || (type !== 'onramp' && type !== 'offramp')) {
+      return res.status(400).json({
+        error: 'Invalid or missing type parameter',
+        message: 'type must be either "onramp" or "offramp"',
+        received: type,
+      });
+    }
 
-    const sourceChainId = fromChainId;
-
-    // Validate required fields
-    if (!amountWei || !walletAddress) {
-      const errorResponse = {
-        error: 'Missing required fields',
-        required: ['amountWei', 'walletAddress'],
+    // Select configuration based on type
+    let config;
+    if (type === 'onramp') {
+      config = {
+        fromToken: ONRAMP_FROM_TOKEN,
+        toToken: ONRAMP_TO_TOKEN,
+        fromChainId: ONRAMP_FROM_CHAIN_ID,
+        toChainId: ONRAMP_TO_CHAIN_ID,
+        toAddress: ONRAMP_TO_ADDRESS,
+        type: 'onramp',
       };
-      console.warn('[API Validation Error] Missing required fields:', {
-        statusCode: 400,
-        error: errorResponse.error,
-        received: {
-          amountWei: !!amountWei,
-          walletAddress: !!walletAddress,
-        },
-        body: req.body,
-      });
-      return res.status(400).json(errorResponse);
-    }
-
-    // For bridge, destination chain is required (default to HyperEVM if not provided)
-    // Need to fetch the destination chain id and address from the database
-    const destinationChainId = toChainId || 999; // HyperEVM
-
-    // Validate addresses
-    if (
-      !/^0x[a-fA-F0-9]{40}$/.test(fromToken) ||
-      !/^0x[a-fA-F0-9]{40}$/.test(toToken)
-    ) {
-      return res.status(400).json({
-        error: 'Invalid token address format',
-      });
-    }
-
-    if (walletAddress && !/^0x[a-fA-F0-9]{40}$/.test(walletAddress)) {
-      return res.status(400).json({
-        error: 'Invalid user wallet address format',
-      });
-    }
-
-    // Ensure this is actually a bridge (different chains)
-    if (sourceChainId === destinationChainId) {
-      return res.status(400).json({
-        error:
-          'Use /api/swap/route for same-chain swaps. Bridge requires different source and destination chains.',
-      });
-    }
-
-    // Validate amount
-    const amount = BigInt(amountWei);
-    if (amount <= 0n) {
-      return res.status(400).json({
-        error: 'Amount must be greater than 0',
-      });
-    }
-
-    console.log(
-      `[Bridge Request] ${fromToken} → ${toToken}, Amount: ${amountWei} wei, From Chain: ${sourceChainId}, To Chain: ${destinationChainId}`
-    );
-
-    // Get routes from LI.FI
-    // Slippage: User-provided > Auto-calculated > Environment variable > Default (1%)
-    // Max Price Impact: User-provided > Environment variable > Default (5%)
-    const maxPriceImpact =
-      userMaxPriceImpact !== undefined
-        ? parseFloat(userMaxPriceImpact)
-        : parseFloat(process.env.MAX_PRICE_IMPACT || '0.05'); // 5% default
-
-    // Validate max price impact (0% to 100%)
-    if (maxPriceImpact < 0 || maxPriceImpact > 1) {
-      return res.status(400).json({
-        error: 'Max price impact must be between 0 and 1 (0% to 100%)',
-      });
-    }
-
-    // Initial slippage: use user-provided, or conservative default for initial route fetch
-    let initialSlippage =
-      userSlippage !== undefined
-        ? parseFloat(userSlippage)
-        : parseFloat(process.env.SLIPPAGE_TOLERANCE || '0.01'); // 1% default
-
-    // Validate initial slippage (0% to 50%)
-    if (initialSlippage < 0 || initialSlippage > 0.5) {
-      return res.status(400).json({
-        error: 'Slippage must be between 0 and 0.5 (0% to 50%)',
-      });
-    }
-
-    const routesRequest = {
-      fromChainId: sourceChainId,
-      toChainId: destinationChainId,
-      fromTokenAddress: fromToken,
-      toTokenAddress: toToken,
-      fromAddress: walletAddress,
-      toAddress: walletAddress,
-      fromAmount: amountWei,
-      options: {
-        slippage: initialSlippage,
-        maxPriceImpact,
-        allowSwitchChain: false,
-      },
-    };
-
-    let routesResponse;
-    try {
-      routesResponse = await getRoutes(routesRequest);
-    } catch (error) {
-      console.error('[LI.FI Error] Failed to fetch bridge routes:', {
-        error: error.message,
-        name: error.name,
-        stack: error.stack,
-        request: {
-          fromToken,
-          toToken,
-          amountWei,
-          fromChainId: sourceChainId,
-          walletAddress,
-          toChainId: destinationChainId,
-        },
-        routesRequest,
-      });
-      return res.status(500).json({
-        error: 'Failed to fetch bridge routes from LI.FI',
-        message: error.message,
-      });
-    }
-
-    if (!routesResponse.routes || routesResponse.routes.length === 0) {
-      const errorResponse = {
-        error: 'No bridge routes found',
-        message: 'LI.FI could not find a valid route for this bridge',
+    } else {
+      config = {
+        fromToken: OFFRAMP_FROM_TOKEN,
+        toToken: OFFRAMP_TO_TOKEN,
+        fromChainId: OFFRAMP_FROM_CHAIN_ID,
+        toChainId: OFFRAMP_TO_CHAIN_ID,
+        toAddress: OFFRAMP_TO_ADDRESS,
+        type: 'offramp',
       };
-      console.warn('[API Response] No bridge routes found:', {
-        statusCode: 404,
-        request: {
-          fromToken,
-          toToken,
-          amountWei,
-          fromChainId: sourceChainId,
-          toChainId: destinationChainId,
-        },
-        error: errorResponse.error,
-      });
-      return res.status(404).json(errorResponse);
     }
 
-    // Select best route (first route is typically best)
-    // Using Intent-based architecture: Solvers/Relayers handle execution
-    // No restriction to specific bridges - any Intent-based route works
-    let bestRoute = routesResponse.routes[0];
-
-    console.log(
-      `[Bridge Route] Found ${
-        routesResponse.routes.length
-      } route(s), selected best route with tool: ${
-        bestRoute.steps
-          ?.map((s) => s.tool)
-          .filter(Boolean)
-          .join(', ') || 'unknown'
-      }`
-    );
-
-    // Calculate auto slippage if user didn't provide one
-    let finalSlippage = initialSlippage;
-    if (userSlippage === undefined) {
-      const autoSlippage = calculateAutoSlippage(bestRoute);
-
-      // If auto slippage differs significantly from initial (>20% difference), re-fetch routes
-      const slippageDiff = Math.abs(autoSlippage - initialSlippage);
-      const significantDiff = slippageDiff > initialSlippage * 0.2; // 20% threshold
-
-      if (significantDiff && autoSlippage > initialSlippage) {
-        console.log(
-          '[Auto Slippage] Re-fetching bridge routes with optimized slippage:',
-          {
-            initialSlippage: `${(initialSlippage * 100).toFixed(2)}%`,
-            autoSlippage: `${(autoSlippage * 100).toFixed(2)}%`,
-            difference: `${(slippageDiff * 100).toFixed(2)}%`,
-          }
-        );
-
-        // Re-fetch routes with auto-calculated slippage
-        routesRequest.options.slippage = autoSlippage;
-        try {
-          const optimizedRoutesResponse = await getRoutes(routesRequest);
-          if (
-            optimizedRoutesResponse.routes &&
-            optimizedRoutesResponse.routes.length > 0
-          ) {
-            // Select best route from optimized results
-            bestRoute = optimizedRoutesResponse.routes[0];
-            routesResponse = optimizedRoutesResponse;
-            finalSlippage = autoSlippage;
-            console.log(
-              '[Auto Slippage] Successfully re-fetched bridge routes with optimized slippage'
-            );
-          }
-        } catch (refetchError) {
-          console.warn(
-            '[Auto Slippage] Failed to re-fetch bridge routes with optimized slippage, using initial route:',
-            {
-              error: refetchError.message,
-            }
-          );
-          // Continue with initial route
-        }
-      } else {
-        finalSlippage = autoSlippage;
-      }
-    }
-    const steps = bestRoute.steps || [];
-
-    // Extract transactions from route steps with step information
-    // According to LI.FI docs, steps must be executed sequentially
-    const stepsWithTransactions = [];
-
-    for (let stepIndex = 0; stepIndex < steps.length; stepIndex++) {
-      const step = steps[stepIndex];
-      const stepTransactions = [];
-
-      try {
-        // Get transaction request for this step
-        const stepWithTransaction = await getStepTransaction(step);
-
-        // Check if step has transactionRequest
-        if (stepWithTransaction.transactionRequest) {
-          const tx = stepWithTransaction.transactionRequest;
-          // Fee Abstraction: Remove native transfers (value) to enable Privy paymaster
-          // The paymaster will handle gas fees, so we set value to "0"
-          stepTransactions.push({
-            to: tx.to,
-            data: tx.data || '0x',
-            value: '0', // Always set to "0" for fee abstraction/paymaster support
-            chainId: step.action.fromChainId, // Include chain ID for each transaction
-          });
-        } else if (step.includedSteps && step.includedSteps.length > 0) {
-          // Handle steps with includedSteps (LI.FI wraps multiple steps)
-          for (const includedStep of step.includedSteps) {
-            try {
-              const includedStepWithTx = await getStepTransaction(includedStep);
-              if (includedStepWithTx.transactionRequest) {
-                const tx = includedStepWithTx.transactionRequest;
-                // Fee Abstraction: Remove native transfers (value) to enable Privy paymaster
-                stepTransactions.push({
-                  to: tx.to,
-                  data: tx.data || '0x',
-                  value: '0', // Always set to "0" for fee abstraction/paymaster support
-                  chainId: includedStep.action.fromChainId,
-                });
-              }
-            } catch (includedError) {
-              console.warn(
-                '[Step Transaction] Failed to get transaction for included step:',
-                {
-                  stepId: includedStep.id,
-                  error: includedError.message,
-                }
-              );
-            }
-          }
-        }
-
-        // Add step information with its transactions
-        if (stepTransactions.length > 0) {
-          stepsWithTransactions.push({
-            stepIndex: stepIndex + 1, // 1-based index for frontend
-            stepId: step.id,
-            type: step.type, // e.g., 'swap', 'bridge', 'cross'
-            tool: step.tool, // Bridge/DEX name
-            fromChainId: step.action?.fromChainId,
-            toChainId: step.action?.toChainId,
-            fromToken: step.action?.fromToken?.address,
-            toToken: step.action?.toToken?.address,
-            estimatedDuration: step.estimatedDuration,
-            transactions: stepTransactions,
-          });
-        }
-      } catch (stepError) {
-        console.error('[Step Transaction] Failed to get transaction:', {
-          stepId: step.id,
-          stepIndex: stepIndex + 1,
-          error: stepError.message,
-          stepType: step.type,
-        });
-      }
-    }
-
-    // Flatten all transactions for backward compatibility
-    const transactions = stepsWithTransactions.flatMap(
-      (step) => step.transactions
-    );
-
-    if (transactions.length === 0) {
-      console.error('[Bridge Route Error] No executable transactions found:', {
-        routeId: bestRoute.id,
-        stepsCount: steps.length,
-        stepDetails: steps.map((s) => ({
-          id: s.id,
-          type: s.type,
-          tool: s.tool,
-          hasIncludedSteps: !!s.includedSteps,
-          includedStepsCount: s.includedSteps?.length || 0,
-        })),
-      });
-      return res.status(500).json({
-        error: 'No executable transactions in bridge route',
-        message:
-          'LI.FI bridge route does not contain valid transaction data. This may happen if the bridge requires additional steps or the route cannot be executed.',
-      });
-    }
-
-    // Calculate quote info
-    const quote = {
-      fromAmount: bestRoute.fromAmount,
-      toAmount: bestRoute.toAmount,
-      toAmountMin: bestRoute.toAmountMin,
-      gasCosts: bestRoute.gasCosts,
-      estimatedDuration: bestRoute.steps.reduce(
-        (sum, step) => sum + (step.estimatedDuration || 0),
-        0
-      ),
-    };
-
-    console.log(
-      `[Bridge Route] Found route with ${stepsWithTransactions.length} step(s) and ${transactions.length} transaction(s), Quote: ${quote.toAmount} expected output, From Chain: ${sourceChainId}, To Chain: ${destinationChainId}`
-    );
-    console.log(
-      '[Intent-Based Architecture] Bridge route configured with Solvers/Relayers: all transactions have value="0" to enable fee abstraction and Privy paymaster gas sponsorship'
-    );
-
-    const response = {
-      transactions, // Flattened for backward compatibility
-      steps: stepsWithTransactions, // Step-by-step execution info (execute sequentially)
-      quote,
-      routeId: bestRoute.id,
-      slippage: finalSlippage,
-      autoSlippage: userSlippage === undefined,
-      isBridge: true,
-      fromChainId: sourceChainId,
-      toChainId: destinationChainId,
-      feeAbstraction: true, // Indicate that fee abstraction is enabled
-      paymasterCompatible: true, // Indicate that transactions are paymaster-compatible
-    };
-
-    // Log successful response
-    console.log('[API Response] Bridge route response:', {
-      statusCode: 200,
-      routeId: bestRoute.id,
-      transactionsCount: transactions.length,
-      quote: {
-        fromAmount: quote.fromAmount,
-        toAmount: quote.toAmount,
-        toAmountMin: quote.toAmountMin,
-      },
-      timestamp: new Date().toISOString(),
-    });
-
-    // Return transactions for frontend to execute
-    res.json(response);
+    await handleBridgeRoute(req, res, config);
   } catch (error) {
     console.error('[Bridge Route Error] Unexpected error:', {
       error: error.message,
@@ -2523,7 +2603,7 @@ app.listen(PORT, () => {
   console.log(`Health check: http://localhost:${PORT}/health`);
   console.log(`Swap endpoint: POST http://localhost:${PORT}/api/swap/route`);
   console.log(
-    `Bridge endpoint: POST http://localhost:${PORT}/api/bridge/route`
+    `Bridge endpoint: POST http://localhost:${PORT}/api/bridge/route (requires 'type' param: 'onramp' or 'offramp')`
   );
   if (changellyClient) {
     console.log(
