@@ -346,20 +346,121 @@ async function handleBridgeRoute(req, res, config) {
       return res.status(404).json(errorResponse);
     }
 
-    // Select best route (first route is typically best)
+    // Log all routes with their estimated durations
+    console.log('[Routes Response] All routes with estimated durations:');
+    routesResponse.routes.forEach((route, index) => {
+      const totalDuration =
+        route.steps?.reduce(
+          (sum, step) => sum + (step.estimatedDuration || 0),
+          0
+        ) || 0;
+      console.log(
+        `  Route ${index + 1}: ID=${route.id}, Duration=${(
+          totalDuration / 1000
+        ).toFixed(2)}s (${totalDuration}ms), Tool=${
+          route.steps
+            ?.map((s) => s.tool)
+            .filter(Boolean)
+            .join(', ') || 'unknown'
+        }`
+      );
+    });
+
+    // Filter routes by estimated duration (< 15 seconds)
+    // Calculate total estimatedDuration for each route from its steps
+    const MAX_BRIDGE_TIME_MS = 15 * 1000; // 15 seconds in milliseconds
+    const filteredRoutes = routesResponse.routes.filter((route) => {
+      const totalDuration =
+        route.steps?.reduce(
+          (sum, step) => sum + (step.estimatedDuration || 0),
+          0
+        ) || 0;
+      return totalDuration < MAX_BRIDGE_TIME_MS;
+    });
+
+    if (filteredRoutes.length === 0) {
+      const errorResponse = {
+        error: 'No bridge routes found with time < 15s',
+        message:
+          'All available bridge routes have estimated duration >= 15 seconds',
+      };
+      console.warn(`[API Response] No fast bridge routes found (${type}):`, {
+        statusCode: 404,
+        request: {
+          fromToken,
+          toToken,
+          amountWei,
+          fromChainId: sourceChainId,
+          toChainId: destinationChainId,
+        },
+        totalRoutes: routesResponse.routes.length,
+        error: errorResponse.error,
+        routeDurations: routesResponse.routes.map((route) => {
+          const totalDuration =
+            route.steps?.reduce(
+              (sum, step) => sum + (step.estimatedDuration || 0),
+              0
+            ) || 0;
+          return {
+            routeId: route.id,
+            estimatedDuration: totalDuration,
+            estimatedDurationSeconds: (totalDuration / 1000).toFixed(2),
+          };
+        }),
+      });
+      return res.status(404).json(errorResponse);
+    }
+
+    // Sort filtered routes to prioritize "relay" or "across" bridges
+    // Routes with these tools will be sorted first, then by original order
+    const prioritizedRoutes = filteredRoutes.sort((routeA, routeB) => {
+      // Get tools for each route (case-insensitive)
+      const toolsA =
+        routeA.steps?.map((s) => s.tool?.toLowerCase()).filter(Boolean) || [];
+      const toolsB =
+        routeB.steps?.map((s) => s.tool?.toLowerCase()).filter(Boolean) || [];
+
+      // Check if route uses relay or across
+      const hasRelayOrAcrossA = toolsA.some(
+        (tool) => tool === 'relay' || tool === 'across'
+      );
+      const hasRelayOrAcrossB = toolsB.some(
+        (tool) => tool === 'relay' || tool === 'across'
+      );
+
+      // Prioritize routes with relay/across
+      if (hasRelayOrAcrossA && !hasRelayOrAcrossB) return -1;
+      if (!hasRelayOrAcrossA && hasRelayOrAcrossB) return 1;
+      // If both or neither have relay/across, maintain original order
+      return 0;
+    });
+
+    // Select best route from prioritized filtered routes
     // Using Intent-based architecture: Solvers/Relayers handle execution
-    // No restriction to specific bridges - any Intent-based route works
-    let bestRoute = routesResponse.routes[0];
+    // Prioritizing bridges with "relay" or "across" tools, duration < 15 seconds
+    let bestRoute = prioritizedRoutes[0];
+
+    const bestRouteDuration =
+      bestRoute.steps?.reduce(
+        (sum, step) => sum + (step.estimatedDuration || 0),
+        0
+      ) || 0;
+
+    const bestRouteTools =
+      bestRoute.steps?.map((s) => s.tool).filter(Boolean) || [];
+    const isPrioritized = bestRouteTools.some(
+      (tool) =>
+        tool?.toLowerCase() === 'relay' || tool?.toLowerCase() === 'across'
+    );
 
     console.log(
       `[Bridge Route ${type}] Found ${
         routesResponse.routes.length
-      } route(s), selected best route with tool: ${
-        bestRoute.steps
-          ?.map((s) => s.tool)
-          .filter(Boolean)
-          .join(', ') || 'unknown'
-      }`
+      } route(s), filtered to ${
+        filteredRoutes.length
+      } route(s) with time < 15s, prioritized relay/across: ${isPrioritized}, selected best route with tool: ${
+        bestRouteTools.join(', ') || 'unknown'
+      }, estimated duration: ${(bestRouteDuration / 1000).toFixed(2)}s`
     );
 
     // Calculate auto slippage if user didn't provide one
@@ -389,13 +490,70 @@ async function handleBridgeRoute(req, res, config) {
             optimizedRoutesResponse.routes &&
             optimizedRoutesResponse.routes.length > 0
           ) {
-            // Select best route from optimized results
-            bestRoute = optimizedRoutesResponse.routes[0];
-            routesResponse = optimizedRoutesResponse;
-            finalSlippage = autoSlippage;
-            console.log(
-              `[Auto Slippage ${type}] Successfully re-fetched bridge routes with optimized slippage`
-            );
+            // Filter optimized routes by estimated duration (< 15 seconds)
+            const optimizedFilteredRoutes =
+              optimizedRoutesResponse.routes.filter((route) => {
+                const totalDuration =
+                  route.steps?.reduce(
+                    (sum, step) => sum + (step.estimatedDuration || 0),
+                    0
+                  ) || 0;
+                return totalDuration < MAX_BRIDGE_TIME_MS;
+              });
+
+            if (optimizedFilteredRoutes.length > 0) {
+              // Sort optimized routes to prioritize "relay" or "across" bridges because it gives best rate and time
+              const optimizedPrioritizedRoutes = optimizedFilteredRoutes.sort(
+                (routeA, routeB) => {
+                  const toolsA =
+                    routeA.steps
+                      ?.map((s) => s.tool?.toLowerCase())
+                      .filter(Boolean) || [];
+                  const toolsB =
+                    routeB.steps
+                      ?.map((s) => s.tool?.toLowerCase())
+                      .filter(Boolean) || [];
+
+                  const hasRelayOrAcrossA = toolsA.some(
+                    (tool) => tool === 'relay' || tool === 'across'
+                  );
+                  const hasRelayOrAcrossB = toolsB.some(
+                    (tool) => tool === 'relay' || tool === 'across'
+                  );
+
+                  if (hasRelayOrAcrossA && !hasRelayOrAcrossB) return -1;
+                  if (!hasRelayOrAcrossA && hasRelayOrAcrossB) return 1;
+                  return 0;
+                }
+              );
+
+              // Select best route from prioritized filtered optimized results
+              bestRoute = optimizedPrioritizedRoutes[0];
+              routesResponse = optimizedRoutesResponse;
+              finalSlippage = autoSlippage;
+              const optimizedDuration =
+                bestRoute.steps?.reduce(
+                  (sum, step) => sum + (step.estimatedDuration || 0),
+                  0
+                ) || 0;
+              const optimizedTools =
+                bestRoute.steps?.map((s) => s.tool).filter(Boolean) || [];
+              const isOptimizedPrioritized = optimizedTools.some(
+                (tool) =>
+                  tool?.toLowerCase() === 'relay' ||
+                  tool?.toLowerCase() === 'across'
+              );
+              console.log(
+                `[Auto Slippage ${type}] Successfully re-fetched bridge routes with optimized slippage, prioritized relay/across: ${isOptimizedPrioritized}, selected route with duration: ${(
+                  optimizedDuration / 1000
+                ).toFixed(2)}s, tool: ${optimizedTools.join(', ') || 'unknown'}`
+              );
+            } else {
+              console.warn(
+                `[Auto Slippage ${type}] Re-fetched routes but none meet time < 15s requirement, using initial route`
+              );
+              // Continue with initial route
+            }
           }
         } catch (refetchError) {
           console.warn(
